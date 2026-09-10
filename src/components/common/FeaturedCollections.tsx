@@ -62,7 +62,6 @@ interface Props {
 export function FeaturedCollections({
   className = "",
   title = "Featured Collections",
-  description = "Explore our signature tile collections, curated designs, and sanitaryware lines.",
 }: Props) {
   return (
     <section className={`space-y-4 ${className}`}>
@@ -72,7 +71,6 @@ export function FeaturedCollections({
             <Sparkles className="w-4 h-4 text-[#F2C202]" />
             {title}
           </h2>
-          {description && <p className="text-xs text-[#6B6B6B] mt-0.5">{description}</p>}
         </div>
         <Link
           href="/inventory"
