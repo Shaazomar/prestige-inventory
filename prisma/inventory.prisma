@@ -1,16 +1,4 @@
 // Prestige — Dedicated Inventory Data Model (PostgreSQL / Neon)
-//
-// This database holds strictly inventory-related entities:
-// - Stock & Inventory balances
-// - Warehouses
-// - Dealers & Dealer sequences
-// - Stock blocks, block orders, and approval tracking
-// - Movements & inventory audit logs
-// - Procurement, shipments, and receiving records
-// - Stock bookings
-//
-// References to products and variants are made via productId and variantId.
-// Catalog definitions (names, media, descriptions, categories, SEO) live in the CMS DB.
 
 generator client {
   provider = "prisma-client-js"
@@ -19,13 +7,300 @@ generator client {
 
 datasource db {
   provider  = "postgresql"
-  url       = env("DATABASE_URL")
-  directUrl = env("DIRECT_URL")
+  url       = env("INVENTORY_DATABASE_URL")
+  directUrl = env("INVENTORY_DIRECT_URL")
+}
+
+enum Role {
+  SUPER_ADMIN
+  MANAGER
+  WEAVER
+  SHOWROOM_INCHARGE
+  SHOWROOM_STAFF
+}
+
+enum UserStatus {
+  ACTIVE
+  INVITED
+  DEACTIVATED
+  INACTIVE
+  SUSPENDED
 }
 
 enum BlockedBy {
   SAMSHUDIN
   SALMAN
+}
+
+model User {
+  id        String     @id @default(cuid())
+  email     String     @unique
+  loginCode String?    @unique
+  name      String
+  password  String
+  role      Role       @default(WEAVER)
+  status    UserStatus @default(ACTIVE)
+  avatar    String?
+  lastLogin DateTime?
+
+  dealer_id    String?
+  warehouse_id String?
+  showroomId   String?
+  showroom     Showroom?  @relation(fields: [showroomId], references: [id], onDelete: SetNull)
+
+  inviteToken     String?   @unique
+  inviteExpiresAt DateTime?
+  resetToken      String?   @unique
+  resetExpiresAt  DateTime?
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  auditLogs              AuditLog[]
+  notifications          Notification[]
+  announcements          Announcement[]
+  announcementRecipients AnnouncementRecipient[]
+  conversationParticipants ConversationParticipant[]
+  messagesSent           Message[]               @relation("SentMessages")
+  chatAudits             ChatAudit[]
+  bookings               Booking[]               @relation("AssignedBookings")
+
+  @@index([status])
+  @@index([role])
+  @@index([role, status])
+  @@index([showroomId])
+}
+
+model Showroom {
+  id          String    @id @default(cuid())
+  slug        String?   @unique
+  name        String
+  code        String    @unique
+  address     String?
+  addressLine String?
+  locality    String?
+  city        String?
+  state       String?
+  phone       String?
+  email       String?
+  dealerId    String?
+  subtitle    String?
+  published   Boolean?  @default(true)
+  sortOrder   Int?      @default(0)
+  status      String    @default("ACTIVE")
+  createdById String?
+  updatedById String?
+  deletedById String?
+  deletedAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  users User[]
+
+  @@index([status])
+  @@index([dealerId])
+}
+
+model AuditLog {
+  id         String   @id @default(cuid())
+  action     String
+  entity     String
+  entityId   String?
+  userId     String?
+  user       User?    @relation(fields: [userId], references: [id], onDelete: SetNull)
+  roleAtTime String?
+  oldValue   Json?
+  newValue   Json?
+  meta       Json?
+  createdAt  DateTime @default(now())
+
+  @@index([entity, entityId])
+  @@index([userId])
+  @@index([action])
+  @@index([createdAt])
+}
+
+model Category {
+  id          String    @id @default(cuid())
+  slug        String    @unique
+  name        String
+  description String?
+  image       String?
+  icon        String?
+  sortOrder   Int       @default(0)
+  published   Boolean   @default(true)
+  parentId    String?
+  parent      Category?  @relation("CategoryTree", fields: [parentId], references: [id], onDelete: SetNull)
+  children    Category[] @relation("CategoryTree")
+
+  products    Product[]
+  deletedAt   DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  @@index([parentId])
+  @@index([deletedAt])
+}
+
+model ProductType {
+  id          String   @id @default(cuid())
+  slug        String   @unique
+  name        String
+  description String?
+  icon        String?
+  image       String?
+  isActive    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  products             Product[]
+  attributeDefinitions ProductAttributeDefinition[]
+
+  @@index([isActive])
+  @@index([sortOrder])
+}
+
+model ProductAttributeDefinition {
+  id            String      @id @default(cuid())
+  productTypeId String
+  productType   ProductType @relation(fields: [productTypeId], references: [id], onDelete: Cascade)
+  name          String
+  key           String
+  dataType      String      @default("text")
+  unit          String?
+  options       Json?
+  isRequired    Boolean     @default(false)
+  isFilterable  Boolean     @default(true)
+  sortOrder     Int         @default(0)
+  createdAt     DateTime    @default(now())
+  updatedAt     DateTime    @updatedAt
+
+  values ProductAttributeValue[]
+
+  @@unique([productTypeId, key])
+  @@index([productTypeId])
+}
+
+model ProductAttributeValue {
+  id                    String                     @id @default(cuid())
+  productId             String
+  product               Product                    @relation(fields: [productId], references: [id], onDelete: Cascade)
+  attributeDefinitionId String
+  attributeDefinition   ProductAttributeDefinition @relation(fields: [attributeDefinitionId], references: [id], onDelete: Cascade)
+  value                 String
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@unique([productId, attributeDefinitionId])
+  @@index([productId])
+  @@index([attributeDefinitionId])
+}
+
+model Unit {
+  id        String   @id @default(cuid())
+  name      String   @unique
+  symbol    String
+  isActive  Boolean  @default(true)
+  sortOrder Int      @default(0)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  products Product[]
+
+  @@index([isActive])
+}
+
+model Brand {
+  id          String    @id @default(cuid())
+  slug        String    @unique
+  name        String
+  logo        String?
+  banner      String?
+  description String?
+  website     String?
+  featured    Boolean   @default(false)
+  sortOrder   Int       @default(0)
+  published   Boolean   @default(true)
+
+  products  Product[]
+  deletedAt DateTime?
+  createdAt DateTime  @default(now())
+  updatedAt DateTime  @updatedAt
+
+  @@index([deletedAt])
+}
+
+model Collection {
+  id          String    @id @default(cuid())
+  name        String
+  slug        String    @unique
+  description String?
+  image       String?
+  published   Boolean   @default(true)
+  sortOrder   Int       @default(0)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  products Product[] @relation("CollectionProducts")
+
+  @@index([published])
+}
+
+model Product {
+  id               String       @id @default(cuid())
+  slug             String       @unique
+  name             String
+  collection       String?
+  collectionId     String?
+  collectionRelation Collection? @relation("CollectionProducts", fields: [collectionId], references: [id], onDelete: SetNull)
+  description      String?
+  shortDescription String?
+  finish           String?
+  thickness        String?
+  size             String?
+  sizes            Json?
+  material         String?
+  color            String?
+  texture          String?
+  productCode      String?
+  sku              String?      @unique
+  surface          String?
+  lifestyleImage   String?
+  image_key        String?
+  thumbnail_key    String?
+  textureImage     String?
+  images           Json?
+  featured         Boolean      @default(false)
+  published        Boolean      @default(true)
+  status           String       @default("ACTIVE")
+  price            Decimal?     @db.Decimal(10, 2)
+  mrp              Decimal?     @db.Decimal(10, 2)
+  importKey        String?
+  categoryId       String?
+  category         Category?    @relation(fields: [categoryId], references: [id], onDelete: SetNull)
+  brandId          String?
+  brand            Brand?       @relation(fields: [brandId], references: [id], onDelete: SetNull)
+  productTypeId    String?
+  productType      ProductType? @relation(fields: [productTypeId], references: [id], onDelete: SetNull)
+  unitId           String?
+  unitRelation     Unit?        @relation(fields: [unitId], references: [id], onDelete: SetNull)
+
+  attributeValues  ProductAttributeValue[]
+
+  createdById      String?
+  updatedById      String?
+  deletedById      String?
+  deletedAt        DateTime?
+  createdAt        DateTime     @default(now())
+  updatedAt        DateTime     @updatedAt
+
+  @@index([categoryId])
+  @@index([brandId])
+  @@index([productTypeId])
+  @@index([published, deletedAt])
+  @@index([status, deletedAt])
 }
 
 model Warehouse {
@@ -58,302 +333,277 @@ model DealerSequence {
   @@unique([year, dealerCode])
 }
 
+model BlockNumberSequence {
+  year       Int      @id
+  lastNumber Int      @default(0)
+  lastValue  Int?
+  updatedAt  DateTime @updatedAt
+}
+
 model Dealer {
-  id          String   @id @default(cuid())
-  dealerId    String?  @unique
-  dealerCode  String?
-  name        String
-  company     String?
-  contact     String?
-  email       String?  @unique
-  phone       String?
-  address     String?
-  status      String   @default("ACTIVE") // ACTIVE | INACTIVE
-  showroomId  String?
-  createdById String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id           String   @id @default(cuid())
+  name         String
+  code         String?
+  dealerCode   String?
+  dealerId     String?
+  showroomId   String?
+  company      String?
+  contact      String?
+  email        String?  @unique
+  phone        String?
+  city         String?
+  address      String?
+  contactPerson String?
+  status       String   @default("ACTIVE")
+  createdById  String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
 
   stockBlocks   StockBlock[]
   blockOrders   BlockOrder[]
   stockBookings StockBooking[]
 
   @@index([status])
-  @@index([showroomId])
 }
 
 model Inventory {
-  id             String    @id @default(cuid())
-  productId      String    @unique
-  variantId      String?
-  warehouseId    String?
-  warehouse      Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
-  totalStock     Float     @default(0)
-  looseStock     Float     @default(0) // pieces beyond full boxes
-  availableStock Float     @default(0)
-  blockedStock   Float     @default(0)
-  allocatedStock Float     @default(0)
-  reservedStock  Float     @default(0)
-  damagedStock   Float     @default(0)
-  transitStock   Float     @default(0)
-  minimumStock   Float     @default(0)
-  maximumStock   Float     @default(0)
-  reorderLevel   Float     @default(0)
-  stockStatus    String    @default("OUT_OF_STOCK") // AVAILABLE | LOW_STOCK | OUT_OF_STOCK | INCOMING | BLOCKED | PARTIALLY_AVAILABLE | DAMAGED
-  deliveredStock Float     @default(0)
-  brand          String?
-  productName    String?
-  productNumber  String?
-  size           String?
-  remarks        String?
-  sourceFile     String?
-  sourceSheet    String?
-  sourceRow      Int?
-  originalRawData Json?
-  needsReview    Boolean   @default(false)
-  matchConfidence Float?
-  importBatchId  String?
-  importBatch    InventoryImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  id              String   @id @default(cuid())
+  productId       String   @unique
+  variantId       String?
+  warehouseId     String?
+  warehouse       Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
 
+  productName     String?
+  brand           String?
+  size            String?
+  remarks         String?
+  totalStock      Float    @default(0)
+  looseStock      Float    @default(0)
+  allocatedStock  Float    @default(0)
+  availableStock  Float    @default(0)
+  blockedStock    Float    @default(0)
+  damagedStock    Float    @default(0)
+  transitStock    Float    @default(0)
+  deliveredStock  Float    @default(0)
+  reservedStock   Float    @default(0)
+
+  minimumStock    Float?   @default(0)
+  maximumStock    Float?   @default(0)
+  minStockLevel   Float    @default(0)
+  reorderPoint    Float    @default(0)
+  reorderLevel    Float    @default(0)
+  needsReview     Boolean? @default(false)
+  originalRawData Json?
+  stockStatus     String   @default("IN_STOCK")
+
+  lastRestockedAt DateTime?
+  updatedAt       DateTime @updatedAt
+  createdAt       DateTime @default(now())
+
+  history     InventoryHistory[]
   blocks      InventoryBlock[]
-  stockBlocks StockBlock[]
   movements   InventoryMovement[]
+  stockBlocks StockBlock[]
 
   @@index([warehouseId])
   @@index([stockStatus])
-  @@index([productId])
-  @@index([variantId])
 }
 
-model InventoryImportBatch {
-  id                    String      @id
-  sourceFile            String
-  importDate            DateTime    @default(now())
-  recordsProcessed      Int         @default(0)
-  recordsImported       Int         @default(0)
-  recordsMatched        Int         @default(0)
-  recordsUnmatched      Int         @default(0)
-  recordsNeedsReview    Int         @default(0)
-  recordsRejected       Int         @default(0)
-  totalPhysicalStock    Float       @default(0)
-  totalBlockedStock     Float       @default(0)
-  totalAvailableStock   Float       @default(0)
-  excludedDepletedRows  Int         @default(0)
-  excludedInTransitRows Int         @default(0)
-  status                String      @default("COMPLETED")
-  createdAt             DateTime    @default(now())
-  updatedAt             DateTime    @updatedAt
+model InventoryHistory {
+  id          String   @id @default(cuid())
+  inventoryId String
+  inventory   Inventory @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  changeType  String
+  quantity    Float
+  previousQty Float
+  newQty      Float
+  reason      String?
+  createdById String?
+  createdAt   DateTime @default(now())
 
-  inventoryRecords      Inventory[]
-  reviewQueueItems      InventoryReviewQueue[]
+  @@index([inventoryId])
 }
 
-model InventoryReviewQueue {
-  id                    String               @id @default(cuid())
-  importBatchId         String
-  importBatch           InventoryImportBatch @relation(fields: [importBatchId], references: [id], onDelete: Cascade)
-  sourceSheet           String
-  sourceRow             Int
-  rawData               Json
-  detectedBrand         String?
-  detectedSize          String?
-  detectedProductName   String?
-  detectedProductNumber String?
-  matchCandidates       Json?
-  matchConfidence       Float?
-  reasonForReview       String
-  status                String               @default("PENDING")
-  resolvedProductId     String?
-  resolvedAt            DateTime?
-  resolvedBy            String?
-  createdAt             DateTime             @default(now())
-  updatedAt             DateTime             @updatedAt
+model InventoryBlock {
+  id          String    @id @default(cuid())
+  inventoryId String
+  inventory   Inventory @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  quantity    Float
+  reason      String
+  reference   String?
+  createdById String
+  expiresAt   DateTime?
+  releasedAt  DateTime?
+  status      String    @default("ACTIVE")
+  createdAt   DateTime  @default(now())
 
-  @@index([importBatchId])
+  @@index([inventoryId])
   @@index([status])
-}
-
-model BlockNumberSequence {
-  year      Int      @id
-  lastValue Int      @default(0)
-  updatedAt DateTime @updatedAt
-}
-
-model BlockOrder {
-  id            String     @id @default(cuid())
-  orderNumber   String     @unique
-  dealerId      String?
-  dealer        Dealer?    @relation(fields: [dealerId], references: [id], onDelete: SetNull)
-  showroomId    String?
-  warehouseId   String?
-  warehouse     Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
-  requestedBy   String
-  createdById   String?
-  createdRole   String?
-  approvalRoute String     @default("DIRECT") // DIRECT | INCHARGE
-  remarks       String?
-  createdAt     DateTime   @default(now())
-  expiresAt     DateTime?
-
-  items         StockBlock[]
-
-  @@index([dealerId])
-  @@index([warehouseId])
-  @@index([showroomId])
 }
 
 model StockBlock {
-  id                        String        @id @default(cuid())
-  block_number              String?       @unique
-  block_type                String        @default("BLOCKED") // BLOCKED | CONFIRMED
-  productId                 String
-  variantId                 String?
-  inventoryId               String
-  inventory                 Inventory     @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
-  blockOrderId              String?
-  blockOrder                BlockOrder?   @relation(fields: [blockOrderId], references: [id], onDelete: Cascade)
-  warehouseId               String?
-  warehouse                 Warehouse?    @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
-  dealerId                  String?
-  dealer                    Dealer?       @relation(fields: [dealerId], references: [id], onDelete: SetNull)
-  showroomId                String?
-  quantity                  Float
-  shippedQuantity           Float         @default(0)
-  deliveredQuantity         Float         @default(0)
-  shortageQuantity          Float         @default(0)
+  id                       String   @id @default(cuid())
+  block_number             String?
+  block_type               String?
+  productId                String
+  variantId                String?
+  quantity                 Float?   @default(0)
+  dealerId                 String
+  dealer                   Dealer   @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+  showroomId               String?
+  warehouseId              String?
+  warehouse                Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  status                   String   @default("PENDING_APPROVAL")
+  blockedBy                BlockedBy?
+  blocked_by               String?
+  createdRole              String?
+  approvalRoute            String?
+  expiresAt                DateTime?
+  createdById              String?
+  requestedBy              String?
+  approvedBy               String?
+  approvedAt               DateTime?
+  inchargeApprovedBy       String?
+  inchargeApprovedAt       DateTime?
+  managerApprovedBy        String?
+  managerApprovedAt        DateTime?
+  readyToShipAt            DateTime?
+  shippedBy                String?
+  shippedAt                DateTime?
+  driverName               String?
+  driverPhone              String?
+  deliveredAt              DateTime?
+  cancelledAt              DateTime?
+  shippedQuantity          Float?   @default(0)
+  deliveredQuantity        Float?   @default(0)
+  expectedDeliveryAt       DateTime?
+  releasedAt               DateTime?
+  transporter              String?
+  vehicleNumber            String?
+  note                     String?
+  remarks                  String?
+  shortageQuantity         Float?   @default(0)
   procurementShipmentItemId String?
   procurementShipmentItem   ShipmentItem? @relation(fields: [procurementShipmentItemId], references: [id], onDelete: SetNull)
-  requestedBy               String
-  createdById               String?
-  createdRole               String?
-  approvedBy                String?
-  inchargeApprovedBy        String?
-  inchargeApprovedAt        DateTime?
-  managerApprovedBy         String?
-  managerApprovedAt         DateTime?
-  blocked_by                BlockedBy?
-  status                    String        @default("PENDING_MANAGER_APPROVAL")
-  remarks                   String?
-  approvalRoute             String        @default("DIRECT") // DIRECT | INCHARGE
-  createdAt                 DateTime      @default(now())
-  approvedAt                DateTime?
-  readyToShipAt             DateTime?
-  shippedAt                 DateTime?
-  expiresAt                 DateTime?
-  confirmedAt               DateTime?
-  releasedAt                DateTime?
-  cancelledAt               DateTime?
-  deliveredAt               DateTime?
-  vehicleNumber             String?
-  driverName                String?
-  driverPhone               String?
-  transporter               String?
-  expectedDeliveryAt        DateTime?
-  shippedBy                 String?
+  inventoryId              String?
+  inventory                Inventory?    @relation(fields: [inventoryId], references: [id], onDelete: SetNull)
+  blockOrderId             String?
+  createdAt                DateTime @default(now())
 
-  @@index([inventoryId])
+  blockOrders BlockOrder[]
+
   @@index([productId])
-  @@index([variantId])
   @@index([dealerId])
-  @@index([warehouseId])
   @@index([showroomId])
+  @@index([warehouseId])
   @@index([status])
+  @@index([expiresAt])
 }
 
-model InventoryMovement {
-  id               String     @id @default(cuid())
-  inventoryId      String
-  inventory        Inventory  @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
-  productId        String
-  variantId        String?
-  warehouseId      String?
-  warehouse        Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
-  movementType     String     // STOCK_IN | STOCK_OUT | BLOCKED | BLOCK_RELEASED | ALLOCATED | DEALLOCATED | DISPATCHED | IN_TRANSIT | RECEIVED | DAMAGED | RETURNED | TRANSFER_IN | TRANSFER_OUT | ADJUSTMENT
-  quantity         Float
-  previousQuantity Float
-  newQuantity      Float
-  referenceType    String?    // BLOCK | SHIPMENT | ADJUSTMENT | ORDER
-  referenceId      String?
-  reason           String?
-  performedBy      String
-  createdAt        DateTime   @default(now())
+model BlockOrder {
+  id           String      @id @default(cuid())
+  orderNumber  String?
+  order_number String?
+  stockBlockId String?
+  stockBlock   StockBlock? @relation(fields: [stockBlockId], references: [id], onDelete: Cascade)
+  dealerId     String
+  dealer       Dealer      @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+  showroomId   String?
+  warehouseId  String?
+  warehouse    Warehouse?  @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  quantity     Int         @default(0)
+  status       String      @default("PENDING")
+  createdById  String?
+  requestedBy  String?
+  createdRole  String?
+  approvalRoute String?
+  expiresAt    DateTime?
+  notes        String?
+  createdAt    DateTime    @default(now())
+  updatedAt    DateTime?   @updatedAt
 
-  @@index([inventoryId])
-  @@index([productId])
-  @@index([warehouseId])
-  @@index([movementType])
-  @@index([createdAt])
+  @@index([stockBlockId])
+  @@index([dealerId])
+  @@index([showroomId])
+  @@index([status])
 }
 
 model Shipment {
   id                String         @id @default(cuid())
   shipmentNumber    String         @unique
-  supplier          String?
   purchaseReference String?
+  supplier          String?
+  origin            String?
+  destination       String?
   warehouseId       String?
   warehouse         Warehouse?     @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
-  status            String         @default("EXPECTED") // EXPECTED | DISPATCHED | IN_TRANSIT | ARRIVED | RECEIVING | PARTIALLY_RECEIVED | RECEIVED | CANCELLED
-  expectedDate      DateTime?
-  dispatchDate      DateTime?
-  arrivalDate       DateTime?
+  carrier           String?
+  trackingNumber    String?
+  status            String         @default("EXPECTED")
   remarks           String?
+  expectedDate      DateTime?
+  dispatchedDate    DateTime?
+  dispatchDate      DateTime?
+  arrivedDate       DateTime?
+  arrivalDate       DateTime?
+  receivedDate      DateTime?
+  notes             String?
   createdById       String?
   createdAt         DateTime       @default(now())
   updatedAt         DateTime       @updatedAt
 
-  items             ShipmentItem[]
+  items ShipmentItem[]
 
   @@index([warehouseId])
   @@index([status])
 }
 
 model ShipmentItem {
-  id               String       @id @default(cuid())
+  id               String      @id @default(cuid())
   shipmentId       String
-  shipment         Shipment     @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  shipment         Shipment    @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
   productId        String
   variantId        String?
   expectedQuantity Float
-  receivedQuantity Float        @default(0)
-  damagedQuantity  Float        @default(0)
-  shortQuantity    Float        @default(0)
-  status           String       @default("PENDING")
+  receivedQuantity Float       @default(0)
+  damagedQuantity  Float       @default(0)
+  shortQuantity    Float?      @default(0)
+  unit             String      @default("Boxes")
+  status           String      @default("EXPECTED")
+  notes            String?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
 
-  blocks           StockBlock[]
+  blocks StockBlock[]
 
   @@index([shipmentId])
   @@index([productId])
+  @@index([status])
 }
 
-model InventoryBlock {
-  id              String    @id @default(cuid())
-  inventoryId     String
-  inventory       Inventory @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
-  blockedBy       String    // Dealer name or Sales Representative name
-  quantity        Float     // Quantity in Boxes / Units
-  remarks         String?   // Internal reservation remarks
-  approvalStatus  String    @default("PENDING") // PENDING | APPROVED | REJECTED | EXPIRED
-  blockApprovedBy String?   // Approving manager name
-  expiresAt       DateTime?
-  createdAt       DateTime  @default(now())
-  updatedAt       DateTime  @updatedAt
-
-  @@index([inventoryId])
-}
-
-model InventoryHistory {
-  id          String   @id @default(cuid())
-  productId   String
-  variantId   String?
-  quantity    Float
-  type        String   // ADJUSTMENT | RESTOCK | DAMAGE | RESERVATION | TRANSIT_IN | BLOCK_APPROVED
-  notes       String?
-  createdById String?
-  createdAt   DateTime @default(now())
+model InventoryMovement {
+  id               String    @id @default(cuid())
+  productId        String
+  variantId        String?
+  inventoryId      String
+  inventory        Inventory @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  warehouseId      String
+  warehouse        Warehouse @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  quantity         Float
+  previousQuantity Float?
+  newQuantity      Float?
+  type             String?
+  movementType     String?
+  referenceType    String?
+  referenceId      String?
+  performedBy      String?
+  reason           String?
+  notes            String?
+  createdById      String?
+  createdAt        DateTime  @default(now())
 
   @@index([productId])
+  @@index([inventoryId])
 }
 
 model StockBooking {
@@ -363,7 +613,7 @@ model StockBooking {
   dealer             Dealer             @relation(fields: [dealerId], references: [id], onDelete: Cascade)
   warehouseId        String
   warehouse          Warehouse          @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
-  status             String             @default("DRAFT") // DRAFT | PENDING_APPROVAL | APPROVED | REJECTED | AWAITING_DEALER_CONFIRMATION | CONFIRMED | ALLOCATED | PARTIALLY_FULFILLED | FULFILLED | CANCEL_REQUESTED | CANCELLED | EXPIRED | RELEASED | ON_HOLD
+  status             String             @default("DRAFT")
   requestedBy        String
   requestedAt        DateTime           @default(now())
   expiresAt          DateTime?
@@ -373,7 +623,7 @@ model StockBooking {
   cancelledAt        DateTime?
   releasedAt         DateTime?
   notes              String?
-  priority           String             @default("NORMAL") // NORMAL | HIGH | URGENT
+  priority           String             @default("NORMAL")
   createdAt          DateTime           @default(now())
   updatedAt          DateTime           @updatedAt
   extensionRequested Boolean            @default(false)
@@ -404,4 +654,154 @@ model StockBookingItem {
 
   @@index([bookingId])
   @@index([productId])
+}
+
+model InventoryImportBatch {
+  id          String   @id @default(cuid())
+  fileName    String
+  fileSize    Int
+  status      String   @default("COMPLETED")
+  totalRows   Int      @default(0)
+  importedRows Int     @default(0)
+  errorRows   Int      @default(0)
+  createdById String?
+  createdAt   DateTime @default(now())
+}
+
+model InventoryReviewQueue {
+  id          String   @id @default(cuid())
+  productId   String
+  sku         String?
+  productName String
+  stockQty    Float
+  reason      String
+  status      String   @default("PENDING")
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@index([status])
+}
+
+model Notification {
+  id        String    @id @default(cuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  title     String
+  message   String
+  type      String    @default("INFO")
+  priority  String    @default("NORMAL")
+  link      String?
+  isRead    Boolean   @default(false)
+  readAt    DateTime?
+  data      Json?
+  meta      Json?
+  createdAt DateTime  @default(now())
+
+  @@index([userId, isRead])
+  @@index([createdAt])
+}
+
+model Announcement {
+  id             String                  @id @default(cuid())
+  title          String
+  message        String
+  priority       String                  @default("NORMAL")
+  audienceType   String                  @default("ALL")
+  audienceFilter String?
+  status         String                  @default("PUBLISHED")
+  createdById    String
+  createdBy      User                    @relation(fields: [createdById], references: [id], onDelete: Cascade)
+  scheduledAt    DateTime?
+  expiresAt      DateTime?
+  createdAt      DateTime                @default(now())
+
+  recipients     AnnouncementRecipient[]
+
+  @@index([createdById])
+  @@index([createdAt])
+}
+
+model AnnouncementRecipient {
+  id             String       @id @default(cuid())
+  announcementId String
+  announcement   Announcement @relation(fields: [announcementId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  isRead         Boolean      @default(false)
+  readAt         DateTime?
+  deliveredAt    DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@unique([announcementId, userId])
+  @@index([userId, isRead])
+}
+
+model Booking {
+  id             String    @id @default(cuid())
+  bookingNumber  String    @unique
+  productId      String
+  showroomId     String?
+  userId         String?
+  user           User?     @relation("AssignedBookings", fields: [userId], references: [id], onDelete: SetNull)
+  status         String    @default("PENDING")
+  quantity       Int       @default(1)
+  totalAmount    Decimal?  @db.Decimal(10, 2)
+  customerName   String?
+  customerEmail  String?
+  customerPhone  String?
+  notes          String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([productId])
+  @@index([userId])
+  @@index([status])
+}
+
+model Conversation {
+  id        String   @id @default(cuid())
+  title     String?
+  type      String   @default("DIRECT")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  participants ConversationParticipant[]
+  messages     Message[]
+}
+
+model ConversationParticipant {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  userId         String
+  user           User         @relation(fields: [userId], references: [id], onDelete: Cascade)
+  role           String       @default("MEMBER")
+  lastReadAt     DateTime?
+  createdAt      DateTime     @default(now())
+
+  @@unique([conversationId, userId])
+}
+
+model Message {
+  id             String       @id @default(cuid())
+  conversationId String
+  conversation   Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  senderId       String
+  sender         User         @relation("SentMessages", fields: [senderId], references: [id], onDelete: Cascade)
+  content        String
+  media          Json?
+  createdAt      DateTime     @default(now())
+
+  @@index([conversationId, createdAt])
+}
+
+model ChatAudit {
+  id        String   @id @default(cuid())
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  action    String
+  meta      Json?
+  createdAt DateTime @default(now())
+
+  @@index([userId])
 }
