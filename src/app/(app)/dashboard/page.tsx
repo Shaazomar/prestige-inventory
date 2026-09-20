@@ -3,6 +3,7 @@ import { getInventorySummary } from "@/services/InventoryService";
 import { getSessionContext } from "@/lib/session";
 import { PENDING_BLOCK_STATUSES, isShowroomScoped } from "@/lib/permissions";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { DashboardClient } from "@/app/(app)/dashboard/DashboardClient";
 
 export const revalidate = 0; // Dynamic server-side rendering
@@ -21,14 +22,12 @@ export default async function DashboardPage() {
   // rather than shown unscoped.
   const scoped = isShowroomScoped(session.role);
 
-  // Every independent read goes out in ONE parallel batch. The database is
-  // geographically remote (~1.5s per round trip), so awaiting these in
-  // sequence costs seconds of pure network wait — parallel is ~7x faster.
+  // Every independent read goes out in ONE parallel batch.
   const [summary, recentMovements, pendingBlocks] = await Promise.all([
     getInventorySummary(),
     scoped
       ? Promise.resolve([])
-      : db.inventoryMovement.findMany({
+      : inventoryDb.inventoryMovement.findMany({
           take: 8,
           orderBy: { createdAt: "desc" },
           select: {
@@ -41,12 +40,11 @@ export default async function DashboardPage() {
             inventory: {
               select: {
                 productId: true,
-                product: { select: { name: true, sku: true, size: true } },
               },
             },
           },
         }),
-    db.stockBlock.findMany({
+    inventoryDb.stockBlock.findMany({
       where: {
         status: { in: [...PENDING_BLOCK_STATUSES] },
         ...(scoped ? { showroomId: session.showroomId ?? "__none__" } : {}),
@@ -66,22 +64,38 @@ export default async function DashboardPage() {
     }),
   ]);
 
+  const movementProductIds = Array.from(
+    new Set(recentMovements.map((m) => m.inventory?.productId).filter(Boolean) as string[])
+  );
+  const products = movementProductIds.length > 0
+    ? await db.product.findMany({
+        where: { id: { in: movementProductIds } },
+        select: { id: true, name: true, sku: true, size: true },
+      })
+    : [];
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
   // Serialize movements dates
-  const serializedMovements = recentMovements.map((m) => ({
-    id: m.id,
-    quantity: m.quantity,
-    movementType: m.movementType,
-    reason: m.reason,
-    performedBy: m.performedBy,
-    createdAt: m.createdAt.toISOString(),
-    inventory: m.inventory ? {
-      product: {
-        name: m.inventory.product.name,
-        sku: m.inventory.product.sku || null,
-        size: m.inventory.product.size || null,
-      }
-    } : null
-  }));
+  const serializedMovements = recentMovements.map((m) => {
+    const prod = m.inventory ? productMap.get(m.inventory.productId) : null;
+    return {
+      id: m.id,
+      quantity: m.quantity,
+      movementType: m.movementType,
+      reason: m.reason,
+      performedBy: m.performedBy,
+      createdAt: m.createdAt.toISOString(),
+      inventory: prod
+        ? {
+            product: {
+              name: prod.name,
+              sku: prod.sku || null,
+              size: prod.size || null,
+            },
+          }
+        : null,
+    };
+  });
 
   const serializedPendingBlocks = pendingBlocks.map((b) => ({
     id: b.id,

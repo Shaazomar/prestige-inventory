@@ -2,6 +2,7 @@ import { notFound, redirect } from "next/navigation";
 import Link from "next/link";
 import { ArrowLeft } from "lucide-react";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { getEffectiveSession } from "@/lib/auth";
 import { type Role } from "@/lib/permissions";
 import { deriveProcurementStatus } from "@/lib/procurementStatus";
@@ -24,17 +25,16 @@ export default async function BlockDetailPage({
   const session = await getEffectiveSession();
   if (!session) redirect("/login");
 
-  const block = await db.stockBlock.findFirst({
+  const block = await inventoryDb.stockBlock.findFirst({
     where: { OR: [{ id }, { block_number: id }] },
     include: {
       dealer: { select: { id: true, dealerId: true, name: true, company: true, phone: true } },
-      showroom: { select: { id: true, name: true } },
       warehouse: { select: { id: true, name: true } },
       inventory: {
         select: {
+          productId: true,
           totalStock: true,
           blockedStock: true,
-          product: { select: { id: true, name: true, sku: true, productCode: true, importKey: true, size: true, brand: { select: { name: true } } } },
         },
       },
       blockOrder: { select: { id: true, orderNumber: true } },
@@ -66,15 +66,26 @@ export default async function BlockDetailPage({
     );
   }
 
-  // Audit trail powers the timeline — it is the actual recorded history rather
-  // than steps inferred from the current status.
-  const audit = await db.auditLog.findMany({
-    where: { entity: "StockBlock", entityId: block.id },
-    orderBy: { createdAt: "asc" },
-    select: { id: true, action: true, oldValue: true, newValue: true, meta: true, roleAtTime: true, createdAt: true },
-  });
-
-  const product = block.inventory?.product;
+  // Fetch product, showroom and audit trail from CMS DB
+  const [product, showroom, audit] = await Promise.all([
+    block.inventory?.productId
+      ? db.product.findUnique({
+          where: { id: block.inventory.productId },
+          select: { id: true, name: true, sku: true, productCode: true, importKey: true, size: true, brand: { select: { name: true } } },
+        })
+      : Promise.resolve(null),
+    block.showroomId
+      ? db.showroom.findUnique({
+          where: { id: block.showroomId },
+          select: { id: true, name: true },
+        })
+      : Promise.resolve(null),
+    db.auditLog.findMany({
+      where: { entity: "StockBlock", entityId: block.id },
+      orderBy: { createdAt: "asc" },
+      select: { id: true, action: true, oldValue: true, newValue: true, meta: true, roleAtTime: true, createdAt: true },
+    }),
+  ]);
 
   return (
     <div className="space-y-5">
@@ -135,7 +146,7 @@ export default async function BlockDetailPage({
           expectedDeliveryAt: block.expectedDeliveryAt?.toISOString() ?? null,
           shippedBy: block.shippedBy,
           dealer: block.dealer,
-          showroom: block.showroom,
+          showroom: showroom,
           warehouse: block.warehouse,
           product: product
             ? {

@@ -4,13 +4,11 @@
  *
  * Dealer identifiers look like `2026/PR1/0001`: year, Super-Admin-assigned
  * short code, then a per-code running number. The number is allocated inside
- * the creating transaction so two simultaneous creations can never collide.
+ * the creating transaction in Inventory DB so two simultaneous creations can never collide.
  */
 import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import { invalidateCache } from "@/lib/redis";
-
-/** Same reasoning as the block service: the database is a region away. */
-const DEALER_TX_OPTIONS = { timeout: 30_000, maxWait: 20_000 } as const;
 
 /** Codes are short, uppercase and alphanumeric — they appear inside the ID. */
 export function normaliseDealerCode(code: string): string {
@@ -77,7 +75,7 @@ export async function createDealer({
 
   const year = new Date().getFullYear();
 
-  const dealer = await db.$transaction(async (tx) => {
+  const dealer = await inventoryDb.$transaction(async (tx) => {
     if (email?.trim()) {
       const clash = await tx.dealer.findUnique({ where: { email: email.trim().toLowerCase() } });
       if (clash) throw new Error("A dealer with that email already exists.");
@@ -101,19 +99,19 @@ export async function createDealer({
       },
     });
 
-    await tx.auditLog.create({
-      data: {
-        action: "CREATE_DEALER",
-        entity: "Dealer",
-        entityId: created.id,
-        userId: createdById || null,
-        newValue: { dealerId, dealerCode: code, name: created.name, status },
-        meta: { performedBy: createdByName || "Super Admin", generatedDealerId: dealerId },
-      },
-    });
-
     return created;
-  }, DEALER_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
+
+  await db.auditLog.create({
+    data: {
+      action: "CREATE_DEALER",
+      entity: "Dealer",
+      entityId: dealer.id,
+      userId: createdById || null,
+      newValue: { dealerId: dealer.dealerId, dealerCode: code, name: dealer.name, status },
+      meta: { performedBy: createdByName || "Super Admin", generatedDealerId: dealer.dealerId },
+    },
+  });
 
   await invalidateCache("dealers:*");
   return dealer;
@@ -144,20 +142,17 @@ export async function updateDealer({
   updatedById?: string | null;
   updatedByName?: string;
 }) {
-  const existing = await db.dealer.findUnique({ where: { id } });
+  const existing = await inventoryDb.dealer.findUnique({ where: { id } });
   if (!existing) throw new Error("Dealer not found.");
 
   if (email?.trim() && email.trim().toLowerCase() !== existing.email) {
-    const clash = await db.dealer.findUnique({ where: { email: email.trim().toLowerCase() } });
+    const clash = await inventoryDb.dealer.findUnique({ where: { email: email.trim().toLowerCase() } });
     if (clash) throw new Error("A dealer with that email already exists.");
   }
 
-  const updated = await db.dealer.update({
+  const updated = await inventoryDb.dealer.update({
     where: { id },
     data: {
-      // dealerId and dealerCode are intentionally immutable: the identifier is
-      // referenced by blocks and printed on paperwork, so re-coding a dealer
-      // would silently rewrite history.
       ...(name !== undefined ? { name: name.trim() } : {}),
       ...(company !== undefined ? { company: company?.trim() || null } : {}),
       ...(contact !== undefined ? { contact: contact?.trim() || null } : {}),
@@ -200,10 +195,10 @@ export async function setDealerStatus({
   performedById?: string | null;
   performedByName?: string;
 }) {
-  const existing = await db.dealer.findUnique({ where: { id } });
+  const existing = await inventoryDb.dealer.findUnique({ where: { id } });
   if (!existing) throw new Error("Dealer not found.");
 
-  const updated = await db.dealer.update({ where: { id }, data: { status } });
+  const updated = await inventoryDb.dealer.update({ where: { id }, data: { status } });
 
   await db.auditLog.create({
     data: {
@@ -221,9 +216,9 @@ export async function setDealerStatus({
   return updated;
 }
 
-/** Dealer list with block counts, for the management table. */
+/** Dealer list with block counts and showroom names, for the management table. */
 export async function listDealers() {
-  return db.dealer.findMany({
+  const dealers = await inventoryDb.dealer.findMany({
     orderBy: { createdAt: "desc" },
     select: {
       id: true,
@@ -236,19 +231,33 @@ export async function listDealers() {
       email: true,
       address: true,
       status: true,
+      showroomId: true,
       createdAt: true,
-      showroom: { select: { id: true, name: true } },
       _count: { select: { stockBlocks: true } },
     },
   });
+
+  const showroomIds = dealers.map((d) => d.showroomId).filter(Boolean) as string[];
+  const showrooms = showroomIds.length > 0
+    ? await db.showroom.findMany({
+        where: { id: { in: showroomIds } },
+        select: { id: true, name: true },
+      })
+    : [];
+
+  const showroomMap = new Map(showrooms.map((s) => [s.id, s]));
+
+  return dealers.map((d) => ({
+    ...d,
+    showroom: d.showroomId ? showroomMap.get(d.showroomId) ?? null : null,
+  }));
 }
 
 /** Single dealer with its block history (spec §1: view dealer blocks/history). */
 export async function getDealerDetail(id: string) {
-  return db.dealer.findUnique({
+  const dealer = await inventoryDb.dealer.findUnique({
     where: { id },
     include: {
-      showroom: { select: { id: true, name: true } },
       stockBlocks: {
         orderBy: { createdAt: "desc" },
         take: 50,
@@ -263,4 +272,18 @@ export async function getDealerDetail(id: string) {
       },
     },
   });
+
+  if (!dealer) return null;
+
+  const showroom = dealer.showroomId
+    ? await db.showroom.findUnique({
+        where: { id: dealer.showroomId },
+        select: { id: true, name: true },
+      })
+    : null;
+
+  return {
+    ...dealer,
+    showroom,
+  };
 }

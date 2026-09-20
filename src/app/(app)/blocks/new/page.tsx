@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { getEffectiveSession } from "@/lib/auth";
 import { canCreateBlock, type Role } from "@/lib/permissions";
 import { MultiProductBlockForm } from "@/components/blocks/MultiProductBlockForm";
@@ -24,7 +25,7 @@ export default async function NewBlockPage() {
   }
 
   const [dealers, showroom] = await Promise.all([
-    db.dealer.findMany({
+    inventoryDb.dealer.findMany({
       where: { status: "ACTIVE" },
       select: { id: true, dealerId: true, name: true },
       orderBy: { name: "asc" },

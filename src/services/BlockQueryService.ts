@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import {
   ACTIVE_BLOCK_STATUSES,
   PENDING_BLOCK_STATUSES,
@@ -12,8 +13,7 @@ import { deriveProcurementStatus } from "@/lib/procurementStatus";
  * Reads for the block list and approval queues.
  *
  * Everything the table needs — filtering, sorting, searching, paging and role
- * scoping — happens in the database. The previous page loaded *every* block
- * with no limit and filtered in the browser (spec §25).
+ * scoping — happens in the database.
  */
 
 export interface BlockListFilters {
@@ -47,32 +47,20 @@ const BLOCK_SORTS: Record<string, any> = {
   updated: { createdAt: "desc" },
 };
 
-/**
- * Scope clause for a viewer.
- *
- * Showroom roles see their own showroom only; a user with no showroom
- * assigned sees nothing rather than everything, which is the safe direction.
- * Managers are limited to their warehouse when one is assigned.
- */
 export function blockScopeClause(viewer: BlockViewer): any {
   if (isShowroomScoped(viewer.role)) {
     return { showroomId: viewer.showroomId ?? "__none__" };
   }
   if (viewer.role === "MANAGER" && viewer.warehouseId) {
-    // Blocks raised without a warehouse (no inventory warehouse set) stay
-    // visible so nothing silently disappears from the approval queue.
     return { OR: [{ warehouseId: viewer.warehouseId }, { warehouseId: null }] };
   }
   return {};
 }
 
-/** Translates the status filter, including the aliases the UI links to. */
 function statusClause(status?: string): any {
   if (!status) return {};
 
   if (status === "PENDING") {
-    // "Pending Approvals" — the previous UI linked to the literal "PENDING",
-    // which matches no row in the state machine, so the queue was always empty.
     return { status: { in: [...PENDING_BLOCK_STATUSES] } };
   }
   if (status === "ACTIVE") {
@@ -87,7 +75,6 @@ function statusClause(status?: string): any {
   }
   if (isBlockStatus(status)) return { status };
 
-  // An unrecognised value must not silently widen the result set.
   return { status: "__unknown__" };
 }
 
@@ -120,13 +107,6 @@ function searchClause(search?: string): any {
         { dealer: { is: { name: like(v) } } },
         { dealer: { is: { dealerId: like(v) } } },
         { dealer: { is: { company: like(v) } } },
-        { showroom: { is: { name: like(v) } } },
-        { inventory: { is: { product: { is: { name: like(v) } } } } },
-        { inventory: { is: { product: { is: { sku: like(v) } } } } },
-        { inventory: { is: { product: { is: { productCode: like(v) } } } } },
-        { inventory: { is: { product: { is: { size: like(v) } } } } },
-        { inventory: { is: { product: { is: { color: like(v) } } } } },
-        { inventory: { is: { product: { is: { finish: like(v) } } } } },
       ]),
     };
   });
@@ -134,7 +114,6 @@ function searchClause(search?: string): any {
   return { AND: termClauses };
 }
 
-/** Only the columns the table and the action buttons actually read. */
 const BLOCK_LIST_SELECT = {
   id: true,
   block_number: true,
@@ -147,8 +126,6 @@ const BLOCK_LIST_SELECT = {
   procurementShipmentItem: {
     select: { id: true, status: true, shipment: { select: { id: true, shipmentNumber: true, status: true } } },
   },
-  // Multi-product order this line belongs to, if any (spec — multi-product
-  // blocking). Null for a standalone single-product block.
   blockOrderId: true,
   blockOrder: { select: { id: true, orderNumber: true } },
   requestedBy: true,
@@ -170,6 +147,7 @@ const BLOCK_LIST_SELECT = {
   cancelledAt: true,
   releasedAt: true,
   showroomId: true,
+  productId: true,
   vehicleNumber: true,
   driverName: true,
   driverPhone: true,
@@ -177,25 +155,7 @@ const BLOCK_LIST_SELECT = {
   expectedDeliveryAt: true,
   shippedBy: true,
   dealer: { select: { id: true, dealerId: true, name: true, company: true } },
-  showroom: { select: { id: true, name: true, city: true } },
   warehouse: { select: { id: true, name: true, code: true } },
-  inventory: {
-    select: {
-      product: {
-        select: {
-          id: true,
-          name: true,
-          sku: true,
-          productCode: true,
-          importKey: true,
-          size: true,
-          thumbnail_key: true,
-          image_key: true,
-          brand: { select: { name: true } },
-        },
-      },
-    },
-  },
 } as const;
 
 export type BlockListItem = Awaited<ReturnType<typeof getBlockList>>["items"][number];
@@ -209,9 +169,6 @@ export async function getBlockList(
   const page = Math.max(filters.page || 1, 1);
   const skip = (page - 1) * limit;
 
-  // `baseStatuses` restricts the whole view (e.g. Shipments to the
-  // post-approval lifecycle, Transit to shipped-but-undelivered) before the
-  // tab filter narrows further within it.
   const and: any[] = [
     blockScopeClause(viewer),
     opts?.baseStatuses ? { status: { in: [...opts.baseStatuses] } } : {},
@@ -221,7 +178,6 @@ export async function getBlockList(
 
   if (filters.dealerId) and.push({ dealerId: filters.dealerId });
   if (filters.createdById) and.push({ createdById: filters.createdById });
-  // A showroom filter from the URL can only narrow, never widen, the scope.
   if (filters.showroomId && !isShowroomScoped(viewer.role)) {
     and.push({ showroomId: filters.showroomId });
   }
@@ -243,18 +199,15 @@ export async function getBlockList(
   const where = { AND: and.filter((c) => Object.keys(c).length > 0) };
 
   const [rows, total, statusCounts] = await Promise.all([
-    db.stockBlock.findMany({
+    inventoryDb.stockBlock.findMany({
       where,
       select: BLOCK_LIST_SELECT,
       orderBy: BLOCK_SORTS[filters.sort || "newest"] ?? BLOCK_SORTS.newest,
       skip,
       take: limit,
     }),
-    db.stockBlock.count({ where }),
-    // Tab counts respect scope (and the base status restriction) but ignore
-    // the current tab's own status filter, so the tab bar keeps showing
-    // where the work is instead of collapsing to whichever tab is active.
-    db.stockBlock.groupBy({
+    inventoryDb.stockBlock.count({ where }),
+    inventoryDb.stockBlock.groupBy({
       by: ["status"],
       where: {
         AND: [
@@ -267,11 +220,43 @@ export async function getBlockList(
     }),
   ]);
 
+  // Fetch product catalog info and showroom info for the fetched rows
+  const productIds = Array.from(new Set(rows.map((r) => r.productId).filter(Boolean)));
+  const showroomIds = Array.from(new Set(rows.map((r) => r.showroomId).filter(Boolean) as string[]));
+
+  const [products, showrooms] = await Promise.all([
+    productIds.length > 0
+      ? db.product.findMany({
+          where: { id: { in: productIds } },
+          select: {
+            id: true,
+            name: true,
+            sku: true,
+            productCode: true,
+            importKey: true,
+            size: true,
+            thumbnail_key: true,
+            image_key: true,
+            brand: { select: { name: true } },
+          },
+        })
+      : [],
+    showroomIds.length > 0
+      ? db.showroom.findMany({
+          where: { id: { in: showroomIds } },
+          select: { id: true, name: true, city: true },
+        })
+      : [],
+  ]);
+
+  const productMap = new Map(products.map((p) => [p.id, p]));
+  const showroomMap = new Map(showrooms.map((s) => [s.id, s]));
+
   const countFor = (statuses: readonly string[]) =>
     statusCounts.filter((r) => statuses.includes(r.status)).reduce((n, r) => n + r._count._all, 0);
 
   return {
-    items: rows.map(serialiseBlock),
+    items: rows.map((r) => serialiseBlock(r, productMap.get(r.productId) ?? null, r.showroomId ? showroomMap.get(r.showroomId) ?? null : null)),
     total,
     page,
     limit,
@@ -290,8 +275,6 @@ export async function getBlockList(
   };
 }
 
-/** Dates become ISO strings so the row can cross the server/client boundary. */
-/** Most recent stage timestamp on a block — its effective "updated at". */
 function lastActivityOf(b: any): string | null {
   const stamps = [
     b.deliveredAt,
@@ -309,8 +292,7 @@ function lastActivityOf(b: any): string | null {
   return new Date(Math.max(...stamps.map((d) => d.getTime()))).toISOString();
 }
 
-function serialiseBlock(b: any) {
-  const product = b.inventory?.product ?? null;
+function serialiseBlock(b: any, product: any = null, showroom: any = null) {
   return {
     id: b.id,
     blockNumber: b.block_number,
@@ -319,8 +301,6 @@ function serialiseBlock(b: any) {
     quantity: b.quantity,
     shippedQuantity: b.shippedQuantity,
     deliveredQuantity: b.deliveredQuantity,
-    // Overstock/procurement spec §8/§32 — how much of the request is covered
-    // by physical stock vs. still awaiting a purchase order.
     shortageQuantity: b.shortageQuantity ?? 0,
     availableQuantity: Math.max(0, b.quantity - (b.shortageQuantity ?? 0)),
     procurementStatus: deriveProcurementStatus({
@@ -350,8 +330,6 @@ function serialiseBlock(b: any) {
     deliveredAt: b.deliveredAt?.toISOString() ?? null,
     cancelledAt: b.cancelledAt?.toISOString() ?? null,
     releasedAt: b.releasedAt?.toISOString() ?? null,
-    // StockBlock carries a timestamp per stage rather than one updatedAt, so
-    // "last activity" is the most recent of them (§25's Updated column).
     lastActivityAt: lastActivityOf(b),
     vehicleNumber: b.vehicleNumber ?? null,
     driverName: b.driverName ?? null,
@@ -360,7 +338,7 @@ function serialiseBlock(b: any) {
     expectedDeliveryAt: b.expectedDeliveryAt?.toISOString() ?? null,
     shippedBy: b.shippedBy ?? null,
     dealer: b.dealer ?? null,
-    showroom: b.showroom ?? null,
+    showroom: showroom ?? null,
     warehouse: b.warehouse ?? null,
     product: product
       ? {
@@ -375,20 +353,15 @@ function serialiseBlock(b: any) {
   };
 }
 
-/**
- * How many blocks are waiting on this specific user — drives the sidebar
- * badge and the dashboard tile.
- */
 export async function getPendingApprovalCount(viewer: BlockViewer): Promise<number> {
   const scope = blockScopeClause(viewer);
 
   if (viewer.role === "SHOWROOM_INCHARGE") {
-    return db.stockBlock.count({
+    return inventoryDb.stockBlock.count({
       where: {
         AND: [
           scope,
           { status: "PENDING_INCHARGE_APPROVAL" },
-          // A block they raised themselves is not theirs to approve (§11).
           viewer.userId ? { NOT: { createdById: viewer.userId } } : {},
         ].filter((c) => Object.keys(c).length > 0),
       },
@@ -396,7 +369,7 @@ export async function getPendingApprovalCount(viewer: BlockViewer): Promise<numb
   }
 
   if (viewer.role === "MANAGER" || viewer.role === "SUPER_ADMIN") {
-    return db.stockBlock.count({
+    return inventoryDb.stockBlock.count({
       where: { AND: [scope, { status: "PENDING_MANAGER_APPROVAL" }] },
     });
   }

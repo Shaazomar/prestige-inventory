@@ -4,6 +4,7 @@ import { getBlockList } from "@/services/BlockQueryService";
 import { TRANSIT_BLOCK_STATUSES } from "@/lib/permissions";
 import { ShipmentsClientList } from "@/components/blocks/ShipmentsClientList";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 
 export const revalidate = 0;
 
@@ -43,12 +44,12 @@ export default async function TransitPage({
       orderBy: { name: "asc" },
       take: 200,
     }),
-    db.dealer.findMany({
+    inventoryDb.dealer.findMany({
       where: { status: "ACTIVE" },
       select: { id: true, name: true, dealerId: true },
       orderBy: { name: "asc" },
     }),
-    db.warehouse.findMany({
+    inventoryDb.warehouse.findMany({
       select: { id: true, name: true, code: true },
       orderBy: { name: "asc" },
     }),

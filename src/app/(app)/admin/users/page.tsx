@@ -1,5 +1,6 @@
 import React from "react";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { UsersClient } from "./UsersClient";
 import { getSessionContext } from "@/lib/session";
 import { redirect } from "next/navigation";
@@ -18,28 +19,32 @@ export default async function UsersPage() {
   const [users, warehouses, showrooms] = await Promise.all([
     db.user.findMany({
       include: {
-        warehouse: { select: { name: true, code: true } },
         showroom: { select: { name: true } },
       },
       orderBy: { createdAt: "desc" },
     }),
-    db.warehouse.findMany({ select: { id: true, name: true, code: true } }),
+    inventoryDb.warehouse.findMany({ select: { id: true, name: true, code: true } }),
     db.showroom.findMany({ select: { id: true, name: true } }),
   ]);
 
-  const serializedUsers = users.map((u) => ({
-    id: u.id,
-    name: u.name,
-    email: u.email,
-    loginCode: u.loginCode || undefined,
-    role: u.role,
-    status: u.status,
-    warehouse_id: u.warehouse_id || undefined,
-    showroomId: u.showroomId || undefined,
-    warehouseName: u.warehouse ? `${u.warehouse.name} (${u.warehouse.code})` : undefined,
-    showroomName: u.showroom?.name,
-    lastLogin: u.lastLogin ? u.lastLogin.toISOString() : null,
-  }));
+  const warehouseMap = new Map(warehouses.map((w) => [w.id, w]));
+
+  const serializedUsers = users.map((u) => {
+    const wh = u.warehouse_id ? warehouseMap.get(u.warehouse_id) : undefined;
+    return {
+      id: u.id,
+      name: u.name,
+      email: u.email,
+      loginCode: u.loginCode || undefined,
+      role: u.role,
+      status: u.status,
+      warehouse_id: u.warehouse_id || undefined,
+      showroomId: u.showroomId || undefined,
+      warehouseName: wh ? `${wh.name} (${wh.code})` : undefined,
+      showroomName: u.showroom?.name,
+      lastLogin: u.lastLogin ? u.lastLogin.toISOString() : null,
+    };
+  });
 
   return (
     <>

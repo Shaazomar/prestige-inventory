@@ -1,4 +1,5 @@
-import { db, STOCK_TX_OPTIONS } from "@/lib/db";
+import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import { sendNotificationsToUsers } from "@/services/NotificationService";
 import { invalidateCache } from "@/lib/redis";
 import {
@@ -315,7 +316,7 @@ export async function recordBlockAudit(
     meta?: Record<string, unknown>;
   }
 ) {
-  await tx.auditLog.create({
+  await db.auditLog.create({
     data: {
       action,
       entity: "StockBlock",
@@ -426,7 +427,7 @@ export async function createBlockRequest({
   }
 
   if (dealerId) {
-    const dealer = await db.dealer.findUnique({
+    const dealer = await inventoryDb.dealer.findUnique({
       where: { id: dealerId },
       select: { id: true, status: true, name: true },
     });
@@ -451,7 +452,7 @@ export async function createBlockRequest({
     );
   }
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     // Serialise on the inventory row. Everything below reads post-lock values,
     // so a concurrent transaction cannot reserve the same stock.
     const inventory = await lockInventoryByProduct(tx, productId);
@@ -537,7 +538,7 @@ export async function createBlockRequest({
     });
 
     return block;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   // Side effects run after the commit so the transaction never waits on a
   // notification write or a Redis round trip (spec §41).
@@ -640,7 +641,7 @@ export async function approveBlock({
   actorShowroomId?: string | null;
   approvedQuantity?: number;
 }) {
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
 
     assertScope(role as Role, block, { showroomId: actorShowroomId });
@@ -760,7 +761,7 @@ export async function approveBlock({
     });
 
     return { block: updated, stage: "MANAGER" as const, finalQty };
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
 
@@ -834,7 +835,7 @@ export async function rejectBlock({
     throw new AppError("A rejection reason is required.", 400, "VALIDATION");
   }
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
 
     assertScope(role as Role, block, { showroomId: actorShowroomId });
@@ -874,7 +875,7 @@ export async function rejectBlock({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   await notifyBlockParties(result, {
@@ -900,7 +901,7 @@ export async function markBlockReadyToShip({
   performedById?: string | null;
   role: string;
 }) {
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const block = await lockBlock(tx, blockId);
     if (!block) throw new AppError("Stock block request not found.", 404, "NOT_FOUND");
 
@@ -926,7 +927,7 @@ export async function markBlockReadyToShip({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   return result;
@@ -963,7 +964,7 @@ export async function shipBlock({
   performedById?: string | null;
   role: string;
 }) {
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
 
     assertPermission(
@@ -1068,7 +1069,7 @@ export async function shipBlock({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   await notifyBlockParties(result, {
@@ -1115,7 +1116,7 @@ export async function deliverBlock({
   performedById?: string | null;
   role: string;
 }) {
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
 
     assertPermission(
@@ -1184,7 +1185,7 @@ export async function deliverBlock({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   await notifyBlockParties(result, {
@@ -1213,7 +1214,7 @@ export async function cancelBlock({
   actorShowroomId?: string | null;
   reason?: string;
 }) {
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
 
     assertScope(role as Role, block, { showroomId: actorShowroomId });
@@ -1254,7 +1255,7 @@ export async function cancelBlock({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   await notifyBlockParties(result, {
@@ -1304,7 +1305,7 @@ export async function releaseBlock({
   /** Set by the expiry worker, which acts as the system rather than a user. */
   skipPermissionCheck?: boolean;
 }) {
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
 
     if (!skipPermissionCheck) {
@@ -1341,7 +1342,7 @@ export async function releaseBlock({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   await notifyBlockParties(result, {
@@ -1358,7 +1359,7 @@ export async function releaseBlock({
  * Used by the scheduled worker; bypasses the interactive-user permission check.
  */
 export async function expireBlock({ blockId }: { blockId: string }) {
-  return await db.$transaction(async (tx) => {
+  return await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
     assertTransition(block.status, "EXPIRED");
 
@@ -1383,7 +1384,7 @@ export async function expireBlock({ blockId }: { blockId: string }) {
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 }
 
 /**
@@ -1508,7 +1509,7 @@ export async function releaseExpiredBlocks() {
   // 1. Warn about blocks expiring within two hours — once each. Previously
   // every cron tick re-notified the same block; the audit trail is used as the
   // idempotency record so no extra column is needed.
-  const expiringSoon = await db.stockBlock.findMany({
+  const expiringSoon = await inventoryDb.stockBlock.findMany({
     where: {
       status: { in: [...EXPIRABLE_BLOCK_STATUSES] },
       expiresAt: { gte: now, lte: twoHoursFromNow },
@@ -1552,7 +1553,7 @@ export async function releaseExpiredBlocks() {
 
   // 2. Expire blocks that have passed their expiry date. `expireBlock`
   // performs the release and the status change as one guarded transition.
-  const expiredBlocks = await db.stockBlock.findMany({
+  const expiredBlocks = await inventoryDb.stockBlock.findMany({
     where: {
       status: { in: [...EXPIRABLE_BLOCK_STATUSES] },
       expiresAt: { lte: now },
@@ -1604,7 +1605,7 @@ export async function releaseExpiredBlocks() {
  * at any time — it never invents physical stock, only re-derives the split.
  */
 export async function reconcileInventory({ dryRun = false }: { dryRun?: boolean } = {}) {
-  const inventories = await db.inventory.findMany({
+  const inventories = await inventoryDb.inventory.findMany({
     select: {
       id: true,
       productId: true,
@@ -1624,7 +1625,7 @@ export async function reconcileInventory({ dryRun = false }: { dryRun?: boolean 
   });
 
   // One grouped query rather than one per product.
-  const activeBlocks = await db.stockBlock.groupBy({
+  const activeBlocks = await inventoryDb.stockBlock.groupBy({
     by: ["inventoryId"],
     where: { status: { in: [...ACTIVE_BLOCK_STATUSES] } },
     _sum: { quantity: true, shippedQuantity: true },
@@ -1676,7 +1677,7 @@ export async function reconcileInventory({ dryRun = false }: { dryRun?: boolean 
     });
 
     if (!dryRun) {
-      await db.inventory.update({
+      await inventoryDb.inventory.update({
         where: { id: inv.id },
         data: {
           blockedStock: expectedBlocked,
@@ -1729,7 +1730,7 @@ export async function createLogisticsTransitRecord({
   if (!quantity || quantity <= 0) throw new AppError("Quantity must be greater than zero.", 400, "VALIDATION");
   if (!vehicleNumber?.trim()) throw new AppError("Vehicle number is required.", 400, "VALIDATION");
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const inv = await lockInventoryByProduct(tx, productId);
     if (!inv) throw new AppError("Inventory record not found.", 404, "NOT_FOUND");
 
@@ -1789,7 +1790,7 @@ export async function createLogisticsTransitRecord({
     });
 
     return block;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   return result;
@@ -1831,7 +1832,7 @@ export async function createLogisticsShipmentRecord({
   if (!productId) throw new AppError("Select a product.", 400, "VALIDATION");
   if (!quantity || quantity <= 0) throw new AppError("Quantity must be greater than zero.", 400, "VALIDATION");
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const inv = await lockInventoryByProduct(tx, productId);
     if (!inv) throw new AppError("Inventory record not found.", 404, "NOT_FOUND");
 
@@ -1893,7 +1894,7 @@ export async function createLogisticsShipmentRecord({
     });
 
     return block;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   return result;
@@ -1927,7 +1928,7 @@ export async function updateLogisticsRecord({
 }) {
   assertPermission(role === "SUPER_ADMIN" || role === "MANAGER", "Only Super Admin or Manager can edit logistics records.");
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block } = await loadBlockForMutation(tx, blockId);
 
     const updateData: any = {};
@@ -1958,7 +1959,7 @@ export async function updateLogisticsRecord({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   return result;
@@ -1980,7 +1981,7 @@ export async function deleteLogisticsRecord({
 }) {
   assertPermission(role === "SUPER_ADMIN", "Only Super Admin can delete logistics records.");
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const { block, inv } = await loadBlockForMutation(tx, blockId);
 
     // Roll back inventory metrics if applicable
@@ -2025,7 +2026,7 @@ export async function deleteLogisticsRecord({
     });
 
     return updated;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   return result;

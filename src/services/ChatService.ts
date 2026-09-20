@@ -926,6 +926,21 @@ export async function sendSystemChatEvent(input: {
 export async function searchChatUsers(query: string, currentUserId: string, limit = 20) {
   const q = (query || "").trim();
 
+  let matchingDealerIds: string[] = [];
+  if (q.length > 0) {
+    const { inventoryDb } = await import("@/lib/inventory-db");
+    const matchingDealers = await inventoryDb.dealer.findMany({
+      where: {
+        OR: [
+          { company: { contains: q, mode: "insensitive" } },
+          { name: { contains: q, mode: "insensitive" } },
+        ],
+      },
+      select: { id: true },
+    });
+    matchingDealerIds = matchingDealers.map((d) => d.id);
+  }
+
   const users = await db.user.findMany({
     where: {
       id: { not: currentUserId },
@@ -936,7 +951,7 @@ export async function searchChatUsers(query: string, currentUserId: string, limi
               { name: { contains: q, mode: "insensitive" } },
               { email: { contains: q, mode: "insensitive" } },
               { showroom: { name: { contains: q, mode: "insensitive" } } },
-              { dealer: { company: { contains: q, mode: "insensitive" } } },
+              ...(matchingDealerIds.length > 0 ? [{ dealer_id: { in: matchingDealerIds } }] : []),
             ],
           }
         : {}),
@@ -947,12 +962,29 @@ export async function searchChatUsers(query: string, currentUserId: string, limi
       email: true,
       role: true,
       avatar: true,
+      dealer_id: true,
       showroom: { select: { id: true, name: true } },
-      dealer: { select: { id: true, company: true } },
     },
     orderBy: { name: "asc" },
     take: limit,
   });
 
-  return users;
+  const userDealerIds = Array.from(new Set(users.map((u) => u.dealer_id).filter(Boolean) as string[]));
+  const dealers = userDealerIds.length > 0
+    ? await (await import("@/lib/inventory-db")).inventoryDb.dealer.findMany({
+        where: { id: { in: userDealerIds } },
+        select: { id: true, company: true },
+      })
+    : [];
+  const dealerMap = new Map(dealers.map((d) => [d.id, d]));
+
+  return users.map((u) => ({
+    id: u.id,
+    name: u.name,
+    email: u.email,
+    role: u.role,
+    avatar: u.avatar,
+    showroom: u.showroom,
+    dealer: u.dealer_id ? dealerMap.get(u.dealer_id) ?? null : null,
+  }));
 }

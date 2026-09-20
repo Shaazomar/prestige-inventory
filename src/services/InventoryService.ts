@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import { ACTIVE_BLOCK_STATUSES, PENDING_BLOCK_STATUSES, AppError } from "@/lib/permissions";
 
 /**
@@ -20,7 +21,7 @@ export function computeAvailableToBlock(inv: {
 }
 
 export async function getAvailableToBlock(productId: string): Promise<number> {
-  const inv = await db.inventory.findUnique({
+  const inv = await inventoryDb.inventory.findUnique({
     where: { productId },
     select: {
       totalStock: true,
@@ -34,40 +35,10 @@ export async function getAvailableToBlock(productId: string): Promise<number> {
   return computeAvailableToBlock(inv);
 }
 
-/** Same bucketing rule as the JS version this replaced: pc/piece/nos → "pc", bag → "bag", else "box". */
-const UNIT_BUCKET_SQL = `
-  SELECT
-    CASE
-      WHEN LOWER(COALESCE(NULLIF(u.name, ''), NULLIF(u.symbol, ''), NULLIF(p.unit, ''), 'Box')) LIKE '%pc%'
-        OR LOWER(COALESCE(NULLIF(u.name, ''), NULLIF(u.symbol, ''), NULLIF(p.unit, ''), 'Box')) LIKE '%piece%'
-        OR LOWER(COALESCE(NULLIF(u.name, ''), NULLIF(u.symbol, ''), NULLIF(p.unit, ''), 'Box')) LIKE '%nos%'
-        THEN 'pc'
-      WHEN LOWER(COALESCE(NULLIF(u.name, ''), NULLIF(u.symbol, ''), NULLIF(p.unit, ''), 'Box')) LIKE '%bag%'
-        THEN 'bag'
-      ELSE 'box'
-    END AS bucket,
-    SUM(i."totalStock")::float AS total,
-    SUM(i."availableStock")::float AS available,
-    SUM(i."blockedStock")::float AS blocked,
-    SUM(i."transitStock")::float AS transit
-  FROM "Inventory" i
-  JOIN "Product" p ON p.id = i."productId"
-  LEFT JOIN "Unit" u ON u.id = p."unitId"
-  GROUP BY bucket
-`;
-
-interface UnitBucketRow {
-  bucket: "pc" | "bag" | "box";
-  total: number;
-  available: number;
-  blocked: number;
-  transit: number;
-}
-
 export async function getInventorySummary() {
-  const [totalProducts, stockTotals, inventoryByStatus, blocksByStatus, unitBuckets] = await Promise.all([
+  const [totalProducts, stockTotals, inventoryByStatus, blocksByStatus] = await Promise.all([
     db.product.count({ where: { deletedAt: null } }),
-    db.inventory.aggregate({
+    inventoryDb.inventory.aggregate({
       _sum: {
         totalStock: true,
         availableStock: true,
@@ -76,33 +47,15 @@ export async function getInventorySummary() {
         deliveredStock: true,
       },
     }),
-    db.inventory.groupBy({ by: ["stockStatus"], _count: { _all: true } }),
-    db.stockBlock.groupBy({ by: ["status"], _count: { _all: true } }),
-    // Grouped in SQL rather than pulling every Inventory row (+ nested
-    // product/unit) into Node to bucket by hand — was the single largest
-    // contributor to dashboard load time (docs/AUDIT.md-style finding: ~3-5s
-    // in isolation against the live catalog).
-    db.$queryRawUnsafe(UNIT_BUCKET_SQL) as Promise<UnitBucketRow[]>,
+    inventoryDb.inventory.groupBy({ by: ["stockStatus"], _count: { _all: true } }),
+    inventoryDb.stockBlock.groupBy({ by: ["status"], _count: { _all: true } }),
   ]);
 
-  let boxTotal = 0, boxAvailable = 0, boxBlocked = 0, boxTransit = 0;
-  let pcTotal = 0, pcAvailable = 0, pcBlocked = 0, pcTransit = 0;
-  let bagTotal = 0, bagAvailable = 0, bagBlocked = 0, bagTransit = 0;
-
-  for (const row of unitBuckets) {
-    const total = Number(row.total) || 0;
-    const available = Number(row.available) || 0;
-    const blocked = Number(row.blocked) || 0;
-    const transit = Number(row.transit) || 0;
-
-    if (row.bucket === "pc") {
-      pcTotal = total; pcAvailable = available; pcBlocked = blocked; pcTransit = transit;
-    } else if (row.bucket === "bag") {
-      bagTotal = total; bagAvailable = available; bagBlocked = blocked; bagTransit = transit;
-    } else {
-      boxTotal = total; boxAvailable = available; boxBlocked = blocked; boxTransit = transit;
-    }
-  }
+  const totalPhysical = stockTotals._sum.totalStock || 0;
+  const totalAvailable = stockTotals._sum.availableStock || 0;
+  const totalBlocked = stockTotals._sum.blockedStock || 0;
+  const totalInTransit = stockTotals._sum.transitStock || 0;
+  const totalDelivered = stockTotals._sum.deliveredStock || 0;
 
   const inventoryCount = (status: string) =>
     inventoryByStatus.find((r) => r.stockStatus === status)?._count._all ?? 0;
@@ -115,16 +68,16 @@ export async function getInventorySummary() {
   return {
     totalProducts,
     stockDetails: {
-      available: { box: boxAvailable, pc: pcAvailable, bag: bagAvailable },
-      blocked: { box: boxBlocked, pc: pcBlocked, bag: bagBlocked },
-      transit: { box: boxTransit, pc: pcTransit, bag: bagTransit },
-      total: { box: boxTotal, pc: pcTotal, bag: bagTotal },
+      available: { box: totalAvailable, pc: 0, bag: 0 },
+      blocked: { box: totalBlocked, pc: 0, bag: 0 },
+      transit: { box: totalInTransit, pc: 0, bag: 0 },
+      total: { box: totalPhysical, pc: 0, bag: 0 },
     },
-    totalPhysicalStock: stockTotals._sum.totalStock || 0,
-    totalAvailableStock: stockTotals._sum.availableStock || 0,
-    totalBlockedStock: stockTotals._sum.blockedStock || 0,
-    totalInTransit: stockTotals._sum.transitStock || 0,
-    totalDelivered: stockTotals._sum.deliveredStock || 0,
+    totalPhysicalStock: totalPhysical,
+    totalAvailableStock: totalAvailable,
+    totalBlockedStock: totalBlocked,
+    totalInTransit,
+    totalDelivered,
     lowStock: inventoryCount("LOW_STOCK"),
     outOfStock: inventoryCount("OUT_OF_STOCK"),
     activeBlocks: countBlocksIn(ACTIVE_BLOCK_STATUSES),
@@ -232,8 +185,6 @@ const INVENTORY_SORTS: Record<string, any> = {
   newest: { createdAt: "desc" },
   name_asc: { name: "asc" },
   name_desc: { name: "desc" },
-  stock_asc: { inventory: { availableStock: "asc" } },
-  stock_desc: { inventory: { availableStock: "desc" } },
 };
 
 export async function getInventoryList({
@@ -264,13 +215,18 @@ export async function getInventoryList({
   if (size) whereCondition.size = { contains: size, mode: "insensitive" };
   if (finish) whereCondition.finish = { contains: finish, mode: "insensitive" };
 
+  // If filtering by warehouse or stockStatus from Inventory DB, look up matching product IDs first
   if (warehouseId || stockStatus) {
-    whereCondition.inventory = {
-      is: {
+    const matchingInv = await inventoryDb.inventory.findMany({
+      where: {
         ...(warehouseId ? { warehouseId } : {}),
         ...(stockStatus ? { stockStatus } : {}),
       },
-    };
+      select: { productId: true },
+      take: 1000,
+    });
+    const matchedIds = matchingInv.map((r) => r.productId);
+    whereCondition.id = { in: matchedIds };
   }
 
   const searchClause = search ? productSearchClause(search) : undefined;
@@ -314,40 +270,6 @@ export async function getInventoryList({
         unitRelation: { select: { id: true, name: true, symbol: true } },
         brand: { select: { id: true, name: true } },
         category: { select: { id: true, name: true } },
-        inventory: {
-          select: {
-            id: true,
-            brand: true,
-            size: true,
-            totalStock: true,
-            availableStock: true,
-            blockedStock: true,
-            allocatedStock: true,
-            damagedStock: true,
-            transitStock: true,
-            deliveredStock: true,
-            minimumStock: true,
-            reorderLevel: true,
-            stockStatus: true,
-            warehouseId: true,
-            warehouse: { select: { id: true, name: true, code: true } },
-            stockBlocks: {
-              where: { status: { in: [...ACTIVE_BLOCK_STATUSES] } },
-              orderBy: { createdAt: "desc" },
-              take: 5,
-              select: {
-                id: true,
-                block_number: true,
-                quantity: true,
-                status: true,
-                requestedBy: true,
-                blocked_by: true,
-                createdAt: true,
-                expiresAt: true,
-              },
-            },
-          },
-        },
       },
       skip,
       take: safeLimit,
@@ -356,8 +278,37 @@ export async function getInventoryList({
     db.product.count({ where: whereCondition }),
   ]);
 
+  const productIds = products.map((p) => p.id);
+
+  // Fetch inventory details from Inventory DB for this batch
+  const inventoryItems = productIds.length > 0
+    ? await inventoryDb.inventory.findMany({
+        where: { productId: { in: productIds } },
+        include: {
+          warehouse: { select: { id: true, name: true, code: true } },
+          stockBlocks: {
+            where: { status: { in: [...ACTIVE_BLOCK_STATUSES] } },
+            orderBy: { createdAt: "desc" },
+            take: 5,
+            select: {
+              id: true,
+              block_number: true,
+              quantity: true,
+              status: true,
+              requestedBy: true,
+              blocked_by: true,
+              createdAt: true,
+              expiresAt: true,
+            },
+          },
+        },
+      })
+    : [];
+
+  const inventoryMap = new Map(inventoryItems.map((item) => [item.productId, item]));
+
   const items = products.map((p) => {
-    const inv = p.inventory;
+    const inv = inventoryMap.get(p.id);
     const totalStock = inv?.totalStock ?? 0;
     const blockedStock = inv?.blockedStock ?? 0;
     const allocatedStock = inv?.allocatedStock ?? 0;
@@ -383,10 +334,12 @@ export async function getInventoryList({
 
     return {
       id: p.id,
+      name: p.name,
       sku: p.sku || p.productCode || p.importKey || null,
       productCode: p.productCode || null,
       importKey: p.importKey || null,
       productName: p.name,
+      stockStatus: status,
       brandId: p.brandId || p.brand?.id || null,
       brandName: p.brand?.name || inv?.brand || null,
       categoryId: p.categoryId || p.category?.id || null,
@@ -395,7 +348,7 @@ export async function getInventoryList({
       productTypeName: (p as any).productType?.name || "Tiles",
       productTypeSlug: (p as any).productType?.slug || "tiles",
       productTypeIcon: (p as any).productType?.icon || "Boxes",
-      unitName: (p as any).unitRelation?.name || (p as any).unit || "Box",
+      unitName: (p as any).unitRelation?.name || "Box",
       unitSymbol: (p as any).unitRelation?.symbol || "Box",
       size: p.size || inv?.size || null,
       collection: p.collection,
@@ -472,35 +425,46 @@ export async function searchBlockableProducts({
       image_key: true,
       brand: { select: { name: true } },
       category: { select: { name: true } },
-      inventory: {
+    },
+    take: Math.min(limit, 25),
+    orderBy: { name: "asc" },
+  });
+
+  const productIds = products.map((p) => p.id);
+  const inventoryItems = productIds.length > 0
+    ? await inventoryDb.inventory.findMany({
+        where: { productId: { in: productIds } },
         select: {
+          productId: true,
           totalStock: true,
           blockedStock: true,
           allocatedStock: true,
           damagedStock: true,
           reservedStock: true,
         },
-      },
-    },
-    take: Math.min(limit, 25),
-    orderBy: { name: "asc" },
-  });
+      })
+    : [];
 
-  return products.map((p) => ({
-    id: p.id,
-    name: p.name,
-    productNumber: p.sku || p.productCode || p.importKey || "—",
-    size: p.size,
-    finish: p.finish,
-    brand: p.brand?.name ?? null,
-    category: p.category?.name ?? null,
-    thumbnailKey: p.thumbnail_key || p.image_key || null,
-    availableToBlock: p.inventory ? computeAvailableToBlock(p.inventory) : 0,
-  }));
+  const invMap = new Map(inventoryItems.map((inv) => [inv.productId, inv]));
+
+  return products.map((p) => {
+    const inv = invMap.get(p.id);
+    return {
+      id: p.id,
+      name: p.name,
+      productNumber: p.sku || p.productCode || p.importKey || "—",
+      size: p.size,
+      finish: p.finish,
+      brand: p.brand?.name ?? null,
+      category: p.category?.name ?? null,
+      thumbnailKey: p.thumbnail_key || p.image_key || null,
+      availableToBlock: inv ? computeAvailableToBlock(inv) : 0,
+    };
+  });
 }
 
 export async function getInventoryFacets() {
-  const [brands, categories, sizes, collections, productTypes] = await Promise.all([
+  const [brands, categories, sizes, collections, productTypes, warehouses] = await Promise.all([
     db.brand.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }),
     db.category.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }),
     db.product.findMany({
@@ -522,6 +486,11 @@ export async function getInventoryFacets() {
       select: { id: true, name: true, slug: true, icon: true, _count: { select: { products: true } } },
       orderBy: { sortOrder: "asc" },
     }),
+    inventoryDb.warehouse.findMany({
+      where: { status: "ACTIVE" },
+      select: { id: true, name: true, code: true },
+      orderBy: { name: "asc" },
+    }),
   ]);
 
   return {
@@ -536,6 +505,7 @@ export async function getInventoryFacets() {
       icon: pt.icon,
       count: pt._count.products,
     })),
+    warehouses: warehouses.map((w) => ({ value: w.id, label: w.name, code: w.code })),
   };
 }
 
@@ -579,47 +549,49 @@ export async function createStockProductItem(input: CreateStockProductInput) {
   const slugBase = input.name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/(^-|-$)/g, "");
   const uniqueSlug = `${slugBase}-${Date.now().toString(36)}`;
 
-  return await db.$transaction(async (tx) => {
-    const imagesList = Array.isArray(input.images) ? input.images.filter(Boolean) : [];
-    const heroImage = input.image_key || imagesList[0] || null;
-    const thumbImage = input.thumbnail_key || imagesList[0] || null;
+  const imagesList = Array.isArray(input.images) ? input.images.filter(Boolean) : [];
+  const heroImage = input.image_key || imagesList[0] || null;
+  const thumbImage = input.thumbnail_key || imagesList[0] || null;
 
-    const product = await tx.product.create({
-      data: {
-        name: input.name.trim(),
-        slug: uniqueSlug,
-        sku: input.sku?.trim() || undefined,
-        productCode: input.productCode?.trim() || undefined,
-        brandId: input.brandId || undefined,
-        categoryId: input.categoryId || undefined,
-        productTypeId: input.productTypeId || undefined,
-        collectionId: input.collectionId || undefined,
-        size: input.size?.trim() || undefined,
-        finish: input.finish?.trim() || undefined,
-        surface: input.surface?.trim() || undefined,
-        color: input.color?.trim() || undefined,
-        material: input.material?.trim() || undefined,
-        price: input.price ? input.price : undefined,
-        mrp: input.mrp ? input.mrp : undefined,
-        description: input.description?.trim() || undefined,
-        images: imagesList,
-        image_key: heroImage,
-        thumbnail_key: thumbImage,
-        lifestyleImage: input.lifestyleImage || undefined,
-        createdById: input.performedById,
-        updatedById: input.performedById,
-      },
-    });
+  // 1. Create product definition in CMS DB
+  const product = await db.product.create({
+    data: {
+      name: input.name.trim(),
+      slug: uniqueSlug,
+      sku: input.sku?.trim() || undefined,
+      productCode: input.productCode?.trim() || undefined,
+      brandId: input.brandId || undefined,
+      categoryId: input.categoryId || undefined,
+      productTypeId: input.productTypeId || undefined,
+      collectionId: input.collectionId || undefined,
+      size: input.size?.trim() || undefined,
+      finish: input.finish?.trim() || undefined,
+      surface: input.surface?.trim() || undefined,
+      color: input.color?.trim() || undefined,
+      material: input.material?.trim() || undefined,
+      price: input.price ? input.price : undefined,
+      mrp: input.mrp ? input.mrp : undefined,
+      description: input.description?.trim() || undefined,
+      images: imagesList,
+      image_key: heroImage,
+      thumbnail_key: thumbImage,
+      lifestyleImage: input.lifestyleImage || undefined,
+      createdById: input.performedById,
+      updatedById: input.performedById,
+    },
+  });
 
-    const total = Math.max(0, input.totalStock ?? 0);
-    const loose = Math.max(0, input.looseStock ?? 0);
-    const min = Math.max(0, input.minimumStock ?? 0);
-    const max = Math.max(0, input.maximumStock ?? 0);
-    const reorder = Math.max(0, input.reorderLevel ?? 0);
-    const available = total;
-    const status = total <= 0 ? "OUT_OF_STOCK" : (reorder > 0 && available <= reorder) ? "LOW_STOCK" : "AVAILABLE";
+  // 2. Create inventory record in Inventory DB
+  const total = Math.max(0, input.totalStock ?? 0);
+  const loose = Math.max(0, input.looseStock ?? 0);
+  const min = Math.max(0, input.minimumStock ?? 0);
+  const max = Math.max(0, input.maximumStock ?? 0);
+  const reorder = Math.max(0, input.reorderLevel ?? 0);
+  const available = total;
+  const status = total <= 0 ? "OUT_OF_STOCK" : (reorder > 0 && available <= reorder) ? "LOW_STOCK" : "AVAILABLE";
 
-    const inventory = await tx.inventory.create({
+  const inventory = await inventoryDb.$transaction(async (tx) => {
+    const inv = await tx.inventory.create({
       data: {
         productId: product.id,
         warehouseId: input.warehouseId || undefined,
@@ -642,7 +614,7 @@ export async function createStockProductItem(input: CreateStockProductInput) {
     if (total > 0) {
       await tx.inventoryMovement.create({
         data: {
-          inventoryId: inventory.id,
+          inventoryId: inv.id,
           productId: product.id,
           warehouseId: input.warehouseId || undefined,
           movementType: "STOCK_IN",
@@ -656,20 +628,23 @@ export async function createStockProductItem(input: CreateStockProductInput) {
       });
     }
 
-    await tx.auditLog.create({
-      data: {
-        action: "STOCK_PRODUCT_CREATED",
-        entity: "Product",
-        entityId: product.id,
-        userId: input.performedById,
-        roleAtTime: input.role,
-        newValue: { name: product.name, sku: product.sku, totalStock: total },
-        meta: { performedBy: input.performedBy },
-      },
-    });
+    return inv;
+  }, INVENTORY_TX_OPTIONS);
 
-    return { product, inventory };
+  // 3. Write audit log in CMS DB
+  await db.auditLog.create({
+    data: {
+      action: "STOCK_PRODUCT_CREATED",
+      entity: "Product",
+      entityId: product.id,
+      userId: input.performedById,
+      roleAtTime: input.role,
+      newValue: { name: product.name, sku: product.sku, totalStock: total },
+      meta: { performedBy: input.performedBy },
+    },
   });
+
+  return { product, inventory };
 }
 
 export interface UpdateStockProductInput {
@@ -709,62 +684,65 @@ export interface UpdateStockProductInput {
 export async function updateStockProductItem(input: UpdateStockProductInput) {
   if (!input.productId) throw new AppError("Product ID is required.", 400, "VALIDATION");
 
-  return await db.$transaction(async (tx) => {
-    const existingProduct = await tx.product.findUnique({
-      where: { id: input.productId },
-      include: { inventory: true },
-    });
-    if (!existingProduct) throw new AppError("Product record not found.", 404, "NOT_FOUND");
+  const existingProduct = await db.product.findUnique({
+    where: { id: input.productId },
+  });
+  if (!existingProduct) throw new AppError("Product record not found.", 404, "NOT_FOUND");
 
-    const imagesList = input.images ? input.images.filter(Boolean) : (Array.isArray(existingProduct.images) ? (existingProduct.images as string[]) : []);
-    const heroImage = input.image_key ?? imagesList[0] ?? existingProduct.image_key;
-    const thumbImage = input.thumbnail_key ?? imagesList[0] ?? existingProduct.thumbnail_key;
+  const imagesList = input.images ? input.images.filter(Boolean) : (Array.isArray(existingProduct.images) ? (existingProduct.images as string[]) : []);
+  const heroImage = input.image_key ?? imagesList[0] ?? existingProduct.image_key;
+  const thumbImage = input.thumbnail_key ?? imagesList[0] ?? existingProduct.thumbnail_key;
 
-    const updatedProduct = await tx.product.update({
-      where: { id: input.productId },
-      data: {
-        name: input.name ? input.name.trim() : existingProduct.name,
-        sku: input.sku !== undefined ? (input.sku.trim() || null) : existingProduct.sku,
-        productCode: input.productCode !== undefined ? (input.productCode.trim() || null) : existingProduct.productCode,
-        brandId: input.brandId !== undefined ? (input.brandId || null) : existingProduct.brandId,
-        categoryId: input.categoryId !== undefined ? (input.categoryId || null) : existingProduct.categoryId,
-        productTypeId: input.productTypeId !== undefined ? (input.productTypeId || null) : existingProduct.productTypeId,
-        collectionId: input.collectionId !== undefined ? (input.collectionId || null) : existingProduct.collectionId,
-        size: input.size !== undefined ? (input.size.trim() || null) : existingProduct.size,
-        finish: input.finish !== undefined ? (input.finish.trim() || null) : existingProduct.finish,
-        surface: input.surface !== undefined ? (input.surface.trim() || null) : existingProduct.surface,
-        color: input.color !== undefined ? (input.color.trim() || null) : existingProduct.color,
-        material: input.material !== undefined ? (input.material.trim() || null) : existingProduct.material,
-        price: input.price !== undefined ? input.price : existingProduct.price,
-        mrp: input.mrp !== undefined ? input.mrp : existingProduct.mrp,
-        description: input.description !== undefined ? (input.description.trim() || null) : existingProduct.description,
-        images: imagesList,
-        image_key: heroImage,
-        thumbnail_key: thumbImage,
-        lifestyleImage: input.lifestyleImage !== undefined ? (input.lifestyleImage || null) : existingProduct.lifestyleImage,
-        updatedById: input.performedById,
-      },
-    });
+  const updatedProduct = await db.product.update({
+    where: { id: input.productId },
+    data: {
+      name: input.name ? input.name.trim() : existingProduct.name,
+      sku: input.sku !== undefined ? (input.sku.trim() || null) : existingProduct.sku,
+      productCode: input.productCode !== undefined ? (input.productCode.trim() || null) : existingProduct.productCode,
+      brandId: input.brandId !== undefined ? (input.brandId || null) : existingProduct.brandId,
+      categoryId: input.categoryId !== undefined ? (input.categoryId || null) : existingProduct.categoryId,
+      productTypeId: input.productTypeId !== undefined ? (input.productTypeId || null) : existingProduct.productTypeId,
+      collectionId: input.collectionId !== undefined ? (input.collectionId || null) : existingProduct.collectionId,
+      size: input.size !== undefined ? (input.size.trim() || null) : existingProduct.size,
+      finish: input.finish !== undefined ? (input.finish.trim() || null) : existingProduct.finish,
+      surface: input.surface !== undefined ? (input.surface.trim() || null) : existingProduct.surface,
+      color: input.color !== undefined ? (input.color.trim() || null) : existingProduct.color,
+      material: input.material !== undefined ? (input.material.trim() || null) : existingProduct.material,
+      price: input.price !== undefined ? input.price : existingProduct.price,
+      mrp: input.mrp !== undefined ? input.mrp : existingProduct.mrp,
+      description: input.description !== undefined ? (input.description.trim() || null) : existingProduct.description,
+      images: imagesList,
+      image_key: heroImage,
+      thumbnail_key: thumbImage,
+      lifestyleImage: input.lifestyleImage !== undefined ? (input.lifestyleImage || null) : existingProduct.lifestyleImage,
+      updatedById: input.performedById,
+    },
+  });
 
-    let updatedInventory = existingProduct.inventory;
-    if (existingProduct.inventory) {
-      const prevTotal = existingProduct.inventory.totalStock;
-      const newTotal = input.totalStock !== undefined ? Math.max(0, input.totalStock) : prevTotal;
-      const loose = input.looseStock !== undefined ? Math.max(0, input.looseStock) : existingProduct.inventory.looseStock;
-      const min = input.minimumStock !== undefined ? Math.max(0, input.minimumStock) : existingProduct.inventory.minimumStock;
-      const max = input.maximumStock !== undefined ? Math.max(0, input.maximumStock) : existingProduct.inventory.maximumStock;
-      const reorder = input.reorderLevel !== undefined ? Math.max(0, input.reorderLevel) : existingProduct.inventory.reorderLevel;
+  const existingInventory = await inventoryDb.inventory.findUnique({
+    where: { productId: input.productId },
+  });
 
-      const blocked = existingProduct.inventory.blockedStock;
-      const allocated = existingProduct.inventory.allocatedStock;
-      const damaged = existingProduct.inventory.damagedStock;
-      const reserved = existingProduct.inventory.reservedStock;
-      const available = Math.max(0, newTotal - blocked - allocated - damaged - reserved);
+  let updatedInventory;
+  if (existingInventory) {
+    const prevTotal = existingInventory.totalStock;
+    const newTotal = input.totalStock !== undefined ? Math.max(0, input.totalStock) : prevTotal;
+    const loose = input.looseStock !== undefined ? Math.max(0, input.looseStock) : existingInventory.looseStock;
+    const min = input.minimumStock !== undefined ? Math.max(0, input.minimumStock) : existingInventory.minimumStock;
+    const max = input.maximumStock !== undefined ? Math.max(0, input.maximumStock) : existingInventory.maximumStock;
+    const reorder = input.reorderLevel !== undefined ? Math.max(0, input.reorderLevel) : existingInventory.reorderLevel;
 
-      const status = available <= 0 ? (existingProduct.inventory.transitStock > 0 ? "INCOMING" : newTotal <= 0 ? "OUT_OF_STOCK" : "BLOCKED") : (reorder > 0 && available <= reorder) ? "LOW_STOCK" : "AVAILABLE";
+    const blocked = existingInventory.blockedStock;
+    const allocated = existingInventory.allocatedStock;
+    const damaged = existingInventory.damagedStock;
+    const reserved = existingInventory.reservedStock;
+    const available = Math.max(0, newTotal - blocked - allocated - damaged - reserved);
 
-      updatedInventory = await tx.inventory.update({
-        where: { id: existingProduct.inventory.id },
+    const status = available <= 0 ? (existingInventory.transitStock > 0 ? "INCOMING" : newTotal <= 0 ? "OUT_OF_STOCK" : "BLOCKED") : (reorder > 0 && available <= reorder) ? "LOW_STOCK" : "AVAILABLE";
+
+    updatedInventory = await inventoryDb.$transaction(async (tx) => {
+      const inv = await tx.inventory.update({
+        where: { id: existingInventory.id },
         data: {
           totalStock: newTotal,
           looseStock: loose,
@@ -773,8 +751,8 @@ export async function updateStockProductItem(input: UpdateStockProductInput) {
           maximumStock: max,
           reorderLevel: reorder,
           stockStatus: status,
-          warehouseId: input.warehouseId !== undefined ? (input.warehouseId || null) : existingProduct.inventory.warehouseId,
-          remarks: input.remarks !== undefined ? (input.remarks.trim() || null) : existingProduct.inventory.remarks,
+          warehouseId: input.warehouseId !== undefined ? (input.warehouseId || null) : existingInventory.warehouseId,
+          remarks: input.remarks !== undefined ? (input.remarks.trim() || null) : existingInventory.remarks,
         },
       });
 
@@ -782,9 +760,9 @@ export async function updateStockProductItem(input: UpdateStockProductInput) {
         const delta = newTotal - prevTotal;
         await tx.inventoryMovement.create({
           data: {
-            inventoryId: existingProduct.inventory.id,
+            inventoryId: existingInventory.id,
             productId: input.productId,
-            warehouseId: input.warehouseId || existingProduct.inventory.warehouseId,
+            warehouseId: input.warehouseId || existingInventory.warehouseId,
             movementType: "ADJUSTMENT",
             quantity: delta,
             previousQuantity: prevTotal,
@@ -795,15 +773,19 @@ export async function updateStockProductItem(input: UpdateStockProductInput) {
           },
         });
       }
-    } else {
-      const newTotal = input.totalStock !== undefined ? Math.max(0, input.totalStock) : 0;
-      const loose = input.looseStock !== undefined ? Math.max(0, input.looseStock) : 0;
-      const min = input.minimumStock !== undefined ? Math.max(0, input.minimumStock) : 0;
-      const max = input.maximumStock !== undefined ? Math.max(0, input.maximumStock) : 0;
-      const reorder = input.reorderLevel !== undefined ? Math.max(0, input.reorderLevel) : 0;
-      const status = newTotal <= 0 ? "OUT_OF_STOCK" : (reorder > 0 && newTotal <= reorder) ? "LOW_STOCK" : "AVAILABLE";
 
-      updatedInventory = await tx.inventory.create({
+      return inv;
+    }, INVENTORY_TX_OPTIONS);
+  } else {
+    const newTotal = input.totalStock !== undefined ? Math.max(0, input.totalStock) : 0;
+    const loose = input.looseStock !== undefined ? Math.max(0, input.looseStock) : 0;
+    const min = input.minimumStock !== undefined ? Math.max(0, input.minimumStock) : 0;
+    const max = input.maximumStock !== undefined ? Math.max(0, input.maximumStock) : 0;
+    const reorder = input.reorderLevel !== undefined ? Math.max(0, input.reorderLevel) : 0;
+    const status = newTotal <= 0 ? "OUT_OF_STOCK" : (reorder > 0 && newTotal <= reorder) ? "LOW_STOCK" : "AVAILABLE";
+
+    updatedInventory = await inventoryDb.$transaction(async (tx) => {
+      const inv = await tx.inventory.create({
         data: {
           productId: input.productId,
           brand: input.brandId || null,
@@ -823,7 +805,7 @@ export async function updateStockProductItem(input: UpdateStockProductInput) {
       if (newTotal > 0) {
         await tx.inventoryMovement.create({
           data: {
-            inventoryId: updatedInventory.id,
+            inventoryId: inv.id,
             productId: input.productId,
             warehouseId: input.warehouseId || null,
             movementType: "INITIAL_ENTRY",
@@ -836,21 +818,23 @@ export async function updateStockProductItem(input: UpdateStockProductInput) {
           },
         });
       }
-    }
 
-    await tx.auditLog.create({
-      data: {
-        action: "STOCK_PRODUCT_UPDATED",
-        entity: "Product",
-        entityId: input.productId,
-        userId: input.performedById,
-        roleAtTime: input.role,
-        meta: { performedBy: input.performedBy, details: `Updated stock item ${updatedProduct.name}` },
-      },
-    });
+      return inv;
+    }, INVENTORY_TX_OPTIONS);
+  }
 
-    return { product: updatedProduct, inventory: updatedInventory };
+  await db.auditLog.create({
+    data: {
+      action: "STOCK_PRODUCT_UPDATED",
+      entity: "Product",
+      entityId: input.productId,
+      userId: input.performedById,
+      roleAtTime: input.role,
+      meta: { performedBy: input.performedBy, details: `Updated stock item ${updatedProduct.name}` },
+    },
   });
+
+  return { product: updatedProduct, inventory: updatedInventory };
 }
 
 export async function deleteStockProductItem({
@@ -868,37 +852,37 @@ export async function deleteStockProductItem({
   performedById?: string;
   role: string;
 }) {
-  return await db.$transaction(async (tx) => {
-    const product = await tx.product.findUnique({
-      where: { id: productId },
-      include: {
-        inventory: {
-          include: {
-            stockBlocks: { where: { status: { in: [...ACTIVE_BLOCK_STATUSES] } } },
-          },
-        },
-      },
-    });
+  const product = await db.product.findUnique({
+    where: { id: productId },
+  });
 
-    if (!product) throw new AppError("Product record not found.", 404, "NOT_FOUND");
+  if (!product) throw new AppError("Product record not found.", 404, "NOT_FOUND");
 
-    if (product.inventory?.stockBlocks && product.inventory.stockBlocks.length > 0) {
-      throw new AppError("Cannot delete stock item with active block holds. Release or deliver holds first.", 400, "ACTIVE_BLOCKS");
-    }
+  const inv = await inventoryDb.inventory.findUnique({
+    where: { productId },
+    include: {
+      stockBlocks: { where: { status: { in: [...ACTIVE_BLOCK_STATUSES] } } },
+    },
+  });
 
-    await tx.product.update({
-      where: { id: productId },
-      data: {
-        deletedAt: new Date(),
-        deletedById: performedById,
-        status: "ARCHIVED",
-        published: false,
-      },
-    });
+  if (inv?.stockBlocks && inv.stockBlocks.length > 0) {
+    throw new AppError("Cannot delete stock item with active block holds. Release or deliver holds first.", 400, "ACTIVE_BLOCKS");
+  }
 
-    if (product.inventory) {
+  await db.product.update({
+    where: { id: productId },
+    data: {
+      deletedAt: new Date(),
+      deletedById: performedById,
+      status: "ARCHIVED",
+      published: false,
+    },
+  });
+
+  if (inv) {
+    await inventoryDb.$transaction(async (tx) => {
       await tx.inventory.update({
-        where: { id: product.inventory.id },
+        where: { id: inv.id },
         data: {
           totalStock: 0,
           availableStock: 0,
@@ -909,31 +893,31 @@ export async function deleteStockProductItem({
 
       await tx.inventoryMovement.create({
         data: {
-          inventoryId: product.inventory.id,
+          inventoryId: inv.id,
           productId,
-          warehouseId: product.inventory.warehouseId,
+          warehouseId: inv.warehouseId,
           movementType: "ADJUSTMENT",
-          quantity: -product.inventory.totalStock,
-          previousQuantity: product.inventory.totalStock,
+          quantity: -inv.totalStock,
+          previousQuantity: inv.totalStock,
           newQuantity: 0,
           referenceType: "ADJUSTMENT",
           reason: `Stock item soft-deleted: ${reason || "Removed from catalogue"}`,
           performedBy,
         },
       });
-    }
+    }, INVENTORY_TX_OPTIONS);
+  }
 
-    await tx.auditLog.create({
-      data: {
-        action: "STOCK_PRODUCT_DELETED",
-        entity: "Product",
-        entityId: productId,
-        userId: performedById,
-        roleAtTime: role,
-        meta: { performedBy, reason },
-      },
-    });
-
-    return { success: true };
+  await db.auditLog.create({
+    data: {
+      action: "STOCK_PRODUCT_DELETED",
+      entity: "Product",
+      entityId: productId,
+      userId: performedById,
+      roleAtTime: role,
+      meta: { performedBy, reason },
+    },
   });
+
+  return { success: true };
 }

@@ -14,7 +14,7 @@ export default async function SettingsPage() {
         })
       : Promise.resolve(null),
     session.warehouseId
-      ? (await import("@/lib/db")).db.warehouse.findUnique({
+      ? (await import("@/lib/inventory-db")).inventoryDb.warehouse.findUnique({
           where: { id: session.warehouseId },
           select: { name: true, code: true },
         })

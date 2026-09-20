@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { getSessionContext } from "@/lib/session";
 import { redirect } from "next/navigation";
 import { NewBookingClient } from "@/app/(app)/bookings/new/NewBookingClient";
@@ -16,32 +17,34 @@ export default async function NewBookingPage() {
   }
 
   // Fetch available products, brands, categories, warehouses and dealers
-  const [products, warehouses, dealers] = await Promise.all([
+  const [products, warehouses, dealers, inventories] = await Promise.all([
     db.product.findMany({
       where: { published: true, deletedAt: null },
       include: {
         brand: { select: { name: true } },
         category: { select: { name: true } },
-        inventory: {
-          include: {
-            warehouse: { select: { id: true, name: true } },
-          },
-        },
       },
       orderBy: { name: "asc" },
     }),
-    db.warehouse.findMany({ where: { status: "ACTIVE" } }),
+    inventoryDb.warehouse.findMany({ where: { status: "ACTIVE" } }),
     // A booking is always raised against a dealer/customer, unlike a Block.
-    db.dealer.findMany({
+    inventoryDb.dealer.findMany({
       where: { status: "ACTIVE" },
       select: { id: true, dealerId: true, name: true },
       orderBy: { name: "asc" },
     }),
+    inventoryDb.inventory.findMany({
+      include: {
+        warehouse: { select: { id: true, name: true } },
+      },
+    }),
   ]);
+
+  const inventoryMap = new Map(inventories.map((i) => [i.productId, i]));
 
   // Safe formatting for client
   const serializedProducts = products.map((p) => {
-    const inv = p.inventory || {
+    const inv = inventoryMap.get(p.id) || {
       availableStock: 0,
       transitStock: 0,
       warehouseId: "",

@@ -1,4 +1,5 @@
-import { db, STOCK_TX_OPTIONS } from "@/lib/db";
+import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import { sendNotificationsToUsers } from "@/services/NotificationService";
 import {
   lockInventoryByProduct,
@@ -104,7 +105,7 @@ export async function createMultiProductBlockRequest({
   }
 
   if (dealerId) {
-    const dealer = await db.dealer.findUnique({ where: { id: dealerId }, select: { id: true, status: true, name: true } });
+    const dealer = await inventoryDb.dealer.findUnique({ where: { id: dealerId }, select: { id: true, status: true, name: true } });
     if (!dealer) throw new AppError("That dealer no longer exists.", 404, "NOT_FOUND");
     if (dealer.status !== "ACTIVE") throw new AppError(`Dealer "${dealer.name}" is inactive.`, 400, "VALIDATION");
   }
@@ -125,7 +126,7 @@ export async function createMultiProductBlockRequest({
   const approvalRoute = isStaff ? "INCHARGE" : "DIRECT";
   const expiresAt = new Date(Date.now() + durationHours * 60 * 60 * 1000);
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const orderNumber = await nextBlockNumber(tx);
 
     const order = await tx.blockOrder.create({
@@ -219,7 +220,7 @@ export async function createMultiProductBlockRequest({
     }
 
     return { order, items: createdItems };
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
 
@@ -322,7 +323,7 @@ export async function approveBlockOrder({
   role: string;
   actorShowroomId?: string | null;
 }): Promise<{ order: { id: string; orderNumber: string }; results: ItemActionResult[] }> {
-  const order = await db.blockOrder.findUnique({
+  const order = await inventoryDb.blockOrder.findUnique({
     where: { id: orderId },
     select: { id: true, orderNumber: true, showroomId: true, items: { select: { id: true, block_number: true } } },
   });
@@ -361,7 +362,7 @@ export async function rejectBlockOrder({
   actorShowroomId?: string | null;
   reason: string;
 }): Promise<{ order: { id: string; orderNumber: string }; results: ItemActionResult[] }> {
-  const order = await db.blockOrder.findUnique({
+  const order = await inventoryDb.blockOrder.findUnique({
     where: { id: orderId },
     select: { id: true, orderNumber: true, showroomId: true, items: { select: { id: true, block_number: true } } },
   });
@@ -399,7 +400,7 @@ export async function cancelBlockOrder({
   actorShowroomId?: string | null;
   reason?: string;
 }): Promise<{ order: { id: string; orderNumber: string }; results: ItemActionResult[] }> {
-  const order = await db.blockOrder.findUnique({
+  const order = await inventoryDb.blockOrder.findUnique({
     where: { id: orderId },
     select: { id: true, orderNumber: true, showroomId: true, items: { select: { id: true, block_number: true } } },
   });
@@ -424,31 +425,19 @@ export async function cancelBlockOrder({
 
 /** Full order detail — every item with its product/inventory/procurement context (spec §15/16). */
 export async function getBlockOrderDetail(orderId: string) {
-  const order = await db.blockOrder.findFirst({
+  const order = await inventoryDb.blockOrder.findFirst({
     where: { OR: [{ id: orderId }, { orderNumber: orderId }] },
     include: {
       dealer: { select: { id: true, dealerId: true, name: true, company: true, phone: true } },
-      showroom: { select: { id: true, name: true, city: true } },
       warehouse: { select: { id: true, name: true } },
       items: {
         orderBy: { block_number: "asc" },
         include: {
           inventory: {
             select: {
+              productId: true,
               totalStock: true,
               blockedStock: true,
-              product: {
-                select: {
-                  id: true,
-                  name: true,
-                  sku: true,
-                  productCode: true,
-                  size: true,
-                  thumbnail_key: true,
-                  image_key: true,
-                  brand: { select: { name: true } },
-                },
-              },
             },
           },
           procurementShipmentItem: {
@@ -458,5 +447,50 @@ export async function getBlockOrderDetail(orderId: string) {
       },
     },
   });
-  return order;
+
+  if (!order) return null;
+
+  const productIds = Array.from(
+    new Set(order.items.map((i) => i.inventory?.productId).filter(Boolean) as string[])
+  );
+
+  const [products, showroom] = await Promise.all([
+    productIds.length > 0
+      ? db.product.findMany({
+          where: { id: { in: productIds } },
+          select: {
+            id: true,
+            name: true,
+            sku: true,
+            productCode: true,
+            size: true,
+            thumbnail_key: true,
+            image_key: true,
+            brand: { select: { name: true } },
+          },
+        })
+      : Promise.resolve([]),
+    order.showroomId
+      ? db.showroom.findUnique({
+          where: { id: order.showroomId },
+          select: { id: true, name: true, city: true },
+        })
+      : Promise.resolve(null),
+  ]);
+
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  return {
+    ...order,
+    showroom,
+    items: order.items.map((item) => ({
+      ...item,
+      inventory: item.inventory
+        ? {
+            ...item.inventory,
+            product: productMap.get(item.inventory.productId) ?? null,
+          }
+        : null,
+    })),
+  };
 }

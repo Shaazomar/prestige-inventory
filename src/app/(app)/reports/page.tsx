@@ -1,5 +1,5 @@
 import { redirect } from "next/navigation";
-import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { getSessionContext } from "@/lib/session";
 import { ReportsClient } from "@/app/(app)/reports/ReportsClient";
 
@@ -10,10 +10,10 @@ export default async function ReportsPage() {
   if (!session.authenticated) redirect("/login");
 
   const [totalInventory, stockBlocks, stockBookings, movements] = await Promise.all([
-    db.inventory.count(),
-    db.stockBlock.count(),
-    db.stockBooking.count(),
-    db.inventoryMovement.count(),
+    inventoryDb.inventory.count(),
+    inventoryDb.stockBlock.count(),
+    inventoryDb.stockBooking.count(),
+    inventoryDb.inventoryMovement.count(),
   ]);
 
   return (

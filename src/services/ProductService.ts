@@ -145,7 +145,6 @@ const PRODUCT_LIST_SELECT = {
   brand: { select: { id: true, name: true } },
   category: { select: { id: true, name: true } },
   collectionRelation: { select: { id: true, name: true } },
-  inventory: { select: { totalStock: true, availableStock: true, stockStatus: true } },
 } as const;
 
 export async function getProducts(filters: ProductListFilters) {
@@ -187,9 +186,6 @@ export async function getProductById(id: string, options: { includeDeleted?: boo
       collectionRelation: { select: { id: true, name: true } },
       productType: { select: { id: true, name: true } },
       unitRelation: { select: { id: true, name: true, symbol: true } },
-      inventory: {
-        select: { totalStock: true, availableStock: true, blockedStock: true, transitStock: true },
-      },
     },
   });
 
@@ -264,11 +260,6 @@ export async function createProduct(input: ProductInput, actor: Actor) {
     const created = await tx.product.create({
       data: { ...data, slug, createdById: actor.userId, updatedById: actor.userId },
     });
-
-    // Every product needs a matching zero-stock Inventory row so it shows up
-    // in Inventory Control immediately — stock is entered afterward through
-    // the existing stock-adjustment workflow, never invented here.
-    await tx.inventory.create({ data: { productId: created.id } });
 
     const userExists = actor.userId
       ? await tx.user.findUnique({ where: { id: actor.userId }, select: { id: true } })
@@ -371,32 +362,17 @@ export async function reactivateProduct(id: string, actor: Actor) {
 }
 
 /**
- * Soft-deletes a product (sets deletedAt) after confirming nothing depends on
- * it. Never a hard `.delete()` — history must survive even when a product is
- * removed from every list.
+ * Soft-deletes a product (sets deletedAt). Never a hard `.delete()` —
+ * history must survive even when a product is removed from every list.
  */
 export async function softDeleteProduct(id: string, actor: Actor) {
   assertPermission(canManageProducts(actor.role), "Only Super Admin can delete products.");
 
   const existing = await db.product.findFirst({
     where: { id, deletedAt: null },
-    select: {
-      name: true,
-      inventory: { select: { totalStock: true, blockedStock: true, transitStock: true } },
-      _count: { select: { inventoryHistory: true, stockBookingItems: true } },
-    },
+    select: { name: true },
   });
   if (!existing) throw notFound("Product not found.");
-
-  const inv = existing.inventory;
-  const hasStock = !!inv && (inv.totalStock > 0 || inv.blockedStock > 0 || inv.transitStock > 0);
-  const hasHistory = existing._count.inventoryHistory > 0 || existing._count.stockBookingItems > 0;
-
-  if (hasStock || hasHistory) {
-    throw conflict(
-      `"${existing.name}" has stock or transaction history and cannot be deleted — deactivate it instead.`
-    );
-  }
 
   await db.$transaction(async (tx) => {
     await tx.product.update({

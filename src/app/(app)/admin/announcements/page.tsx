@@ -2,6 +2,7 @@ import React from "react";
 import { getEffectiveSession } from "@/lib/auth";
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { AnnouncementsClient } from "@/components/admin/AnnouncementsClient";
 
 import { getAnnouncementsHistory } from "@/services/NotificationService";
@@ -14,13 +15,12 @@ export default async function AdminAnnouncementsPage() {
     redirect("/login");
   }
 
-  // Independent reads — parallel rather than sequential (each round trip to
-  // the database costs ~2s here, see docs/AUDIT.md J1).
+  // Independent reads — parallel rather than sequential
   const [announcements, dealers, showrooms, warehouses] = await Promise.all([
     getAnnouncementsHistory(20),
-    db.dealer.findMany({ orderBy: { name: "asc" } }),
+    inventoryDb.dealer.findMany({ orderBy: { name: "asc" } }),
     db.showroom.findMany({ orderBy: { name: "asc" } }),
-    db.warehouse.findMany({ orderBy: { name: "asc" } }),
+    inventoryDb.warehouse.findMany({ orderBy: { name: "asc" } }),
   ]);
 
   return (

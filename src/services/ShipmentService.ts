@@ -1,4 +1,5 @@
-import { db, STOCK_TX_OPTIONS } from "@/lib/db";
+import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import {
   lockInventoryByProduct,
   writeInventory,
@@ -42,7 +43,7 @@ export async function createShipment({
     throw new AppError("A purchase order needs at least one item.", 400, "VALIDATION");
   }
 
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     let targetWarehouseId = warehouseId;
     if (!targetWarehouseId) {
       const defaultWh = await tx.warehouse.findFirst();
@@ -96,7 +97,7 @@ export async function createShipment({
     }
 
     return shipment;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   return result;
@@ -120,7 +121,7 @@ export async function advanceShipmentStatus({
   status: "DISPATCHED" | "IN_TRANSIT" | "ARRIVED" | "CANCELLED";
   dispatchDate?: Date;
 }) {
-  const shipment = await db.shipment.findUnique({ where: { id: shipmentId } });
+  const shipment = await inventoryDb.shipment.findUnique({ where: { id: shipmentId } });
   if (!shipment) throw new AppError("Purchase order not found.", 404, "NOT_FOUND");
 
   if (status === "CANCELLED") {
@@ -139,7 +140,7 @@ export async function advanceShipmentStatus({
     }
   }
 
-  return db.shipment.update({
+  return inventoryDb.shipment.update({
     where: { id: shipmentId },
     data: {
       status,
@@ -161,7 +162,7 @@ export async function receiveShipmentStock({
   }>;
   performedBy: string;
 }) {
-  const result = await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const shipment = await tx.shipment.findUnique({
       where: { id: shipmentId },
       include: { items: true },
@@ -279,7 +280,7 @@ export async function receiveShipmentStock({
     });
 
     return updatedShipment;
-  }, STOCK_TX_OPTIONS);
+  }, INVENTORY_TX_OPTIONS);
 
   await invalidateStockCaches();
   return result;

@@ -1,16 +1,13 @@
 import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import { AppError } from "@/lib/permissions";
 import { invalidateCache } from "@/lib/redis";
 
 /**
  * Manual correction of physical stock.
  *
- * Two things were wrong before: the inventory row was never locked (so an
- * adjustment racing a block creation could lose one of the two updates), and
- * the maths ran backwards — it set `availableStock` and then *derived*
- * `totalStock` from it, which lets an adjustment silently invent or destroy
- * physical stock that is currently blocked. Physical stock is the authoritative
- * figure; available is always derived from it.
+ * Runs inside Inventory DB transaction with row-level lock.
+ * Physical stock is authoritative; available is derived from it.
  */
 export async function adjustStock({
   productId,
@@ -27,7 +24,7 @@ export async function adjustStock({
   performedById?: string | null;
   role?: string | null;
 }) {
-  const result = await db.$transaction(
+  const result = await inventoryDb.$transaction(
     async (tx) => {
       const rows = await tx.$queryRaw<
         Array<{
@@ -117,23 +114,23 @@ export async function adjustStock({
         },
       });
 
-      await tx.auditLog.create({
-        data: {
-          action: "STOCK_ADJUSTMENT",
-          entity: "Inventory",
-          entityId: inventory.id,
-          userId: performedById || null,
-          roleAtTime: role || null,
-          oldValue: { totalStock: previousTotal },
-          newValue: { totalStock: newTotal },
-          meta: { performedBy, reason, productId, adjustmentQuantity },
-        },
-      });
-
       return { updatedInventory, movement };
     },
-    { timeout: 30_000, maxWait: 20_000 }
+    INVENTORY_TX_OPTIONS
   );
+
+  await db.auditLog.create({
+    data: {
+      action: "STOCK_ADJUSTMENT",
+      entity: "Inventory",
+      entityId: result.updatedInventory.id,
+      userId: performedById || null,
+      roleAtTime: role || null,
+      oldValue: { totalStock: result.movement.previousQuantity },
+      newValue: { totalStock: result.movement.newQuantity },
+      meta: { performedBy, reason, productId, adjustmentQuantity },
+    },
+  });
 
   await Promise.all([invalidateCache("inventory:*"), invalidateCache("dashboard:*")]);
   return result;

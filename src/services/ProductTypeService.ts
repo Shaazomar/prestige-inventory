@@ -155,31 +155,48 @@ export async function deleteAttributeDefinition(id: string) {
 }
 
 export async function getProductCategoryBreakdown() {
-  const types = await db.productType.findMany({
-    where: { isActive: true },
-    include: {
-      products: {
-        select: {
-          id: true,
-          inventory: {
-            select: { availableStock: true, totalStock: true },
-          },
+  const { inventoryDb } = await import("@/lib/inventory-db");
+
+  const [types, totalProducts] = await Promise.all([
+    db.productType.findMany({
+      where: { isActive: true },
+      include: {
+        products: {
+          where: { deletedAt: null },
+          select: { id: true },
         },
       },
-    },
-    orderBy: { sortOrder: "asc" },
-  });
+      orderBy: { sortOrder: "asc" },
+    }),
+    db.product.count({ where: { deletedAt: null } }),
+  ]);
 
-  const totalProducts = await db.product.count({ where: { deletedAt: null } });
+  const allProductIds = types.flatMap((pt) => pt.products.map((p) => p.id));
+  const inventories = allProductIds.length > 0
+    ? await inventoryDb.inventory.findMany({
+        where: { productId: { in: allProductIds } },
+        select: { productId: true, availableStock: true, totalStock: true },
+      })
+    : [];
+
+  const inventoryMap = new Map<string, { availableStock: number; totalStock: number }>();
+  for (const inv of inventories) {
+    const existing = inventoryMap.get(inv.productId) || { availableStock: 0, totalStock: 0 };
+    inventoryMap.set(inv.productId, {
+      availableStock: existing.availableStock + inv.availableStock,
+      totalStock: existing.totalStock + inv.totalStock,
+    });
+  }
 
   const breakdown = types.map((pt) => {
     let availableStock = 0;
     let totalStock = 0;
 
     for (const p of pt.products) {
-      if (p.inventory) {
-        availableStock += p.inventory.availableStock;
-        totalStock += p.inventory.totalStock;
+      const inv = inventoryMap.get(p.id);
+      if (inv) {
+        availableStock += inv.availableStock;
+        totalStock += inv.totalStock;
       }
     }
 

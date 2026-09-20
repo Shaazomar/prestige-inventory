@@ -4,9 +4,11 @@
   "private": true,
   "scripts": {
     "dev": "next dev --port 3001",
-    "build": "prisma generate && next build",
+    "build": "prisma generate --schema=prisma/schema.prisma && prisma generate --schema=prisma/inventory.prisma && next build",
     "start": "next start --port 3001",
-    "db:generate": "prisma generate",
+    "db:generate": "prisma generate --schema=prisma/schema.prisma && prisma generate --schema=prisma/inventory.prisma",
+    "db:push:inventory": "prisma db push --schema=prisma/inventory.prisma",
+    "db:push:cms": "prisma db push --schema=prisma/schema.prisma",
     "seed:prestige": "tsx scripts/import-prestige-products.ts",
     "migrate:db": "tsx scripts/migrate-database.ts",
     "test:e2e": "tsx scripts/test-e2e-workflow.ts",

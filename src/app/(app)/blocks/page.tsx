@@ -3,6 +3,7 @@ import { getSessionContext } from "@/lib/session";
 import { getBlockList } from "@/services/BlockQueryService";
 import { BlocksClientList } from "@/components/blocks/BlocksClientList";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 
 export const revalidate = 0;
 
@@ -39,7 +40,7 @@ export default async function BlocksPage({
       showroomId: session.showroomId,
       warehouseId: session.warehouseId,
     }),
-    db.dealer.findMany({
+    inventoryDb.dealer.findMany({
       where: { status: "ACTIVE" },
       select: { id: true, name: true, dealerId: true },
       orderBy: { name: "asc" },

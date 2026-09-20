@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { db } from "@/lib/db";
-
+import { inventoryDb } from "@/lib/inventory-db";
 import { getProductImageUrl } from "@/lib/s3";
 
 export async function GET(request: Request) {
@@ -25,28 +25,39 @@ export async function GET(request: Request) {
         image_key: true,
         lifestyleImage: true,
         textureImage: true,
-        inventory: {
-          select: {
-            availableStock: true,
-            transitStock: true,
-            stockStatus: true,
-          },
-        },
       },
       take: 50,
     });
 
+    const productIds = products.map((p) => p.id);
+    const inventories = productIds.length > 0
+      ? await inventoryDb.inventory.findMany({
+          where: { productId: { in: productIds } },
+          select: {
+            productId: true,
+            availableStock: true,
+            transitStock: true,
+            stockStatus: true,
+          },
+        })
+      : [];
+
+    const inventoryMap = new Map(inventories.map((i) => [i.productId, i]));
+
     // Strictly sanitize output to public fields ONLY
-    const publicInventoryList = products.map((p) => ({
-      product_id: p.id,
-      sku: p.sku || p.productCode,
-      tile_name: p.name,
-      size: p.size || null,
-      brand: p.brand?.name || null,
-      stock_available: p.inventory?.availableStock ?? 0,
-      status: p.inventory?.stockStatus ?? "OUT_OF_STOCK",
-      product_image: getProductImageUrl(p) || "",
-    }));
+    const publicInventoryList = products.map((p) => {
+      const inv = inventoryMap.get(p.id);
+      return {
+        product_id: p.id,
+        sku: p.sku || p.productCode,
+        tile_name: p.name,
+        size: p.size || null,
+        brand: p.brand?.name || null,
+        stock_available: inv?.availableStock ?? 0,
+        status: inv?.stockStatus ?? "OUT_OF_STOCK",
+        product_image: getProductImageUrl(p) || "",
+      };
+    });
 
     return NextResponse.json({
       success: true,

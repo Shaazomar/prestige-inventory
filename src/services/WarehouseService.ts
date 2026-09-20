@@ -1,16 +1,32 @@
 import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import { invalidateCache } from "@/lib/redis";
-import { Prisma } from "@prisma/client";
-
-const WAREHOUSE_TX_OPTIONS = { timeout: 15_000, maxWait: 10_000 } as const;
 
 export async function listWarehouses() {
-  return db.warehouse.findMany({
+  const warehouses = await inventoryDb.warehouse.findMany({
     orderBy: { createdAt: "desc" },
     include: {
-      _count: { select: { inventories: true, stockBlocks: true, shipments: true, users: true } },
+      _count: { select: { inventories: true, stockBlocks: true, shipments: true } },
     },
   });
+
+  // Get user assignment counts from CMS DB
+  const warehouseIds = warehouses.map((w) => w.id);
+  const usersByWarehouse = await db.user.groupBy({
+    by: ["warehouse_id"],
+    where: { warehouse_id: { in: warehouseIds } },
+    _count: { _all: true },
+  });
+
+  const userCountMap = new Map(usersByWarehouse.map((u) => [u.warehouse_id, u._count._all]));
+
+  return warehouses.map((w) => ({
+    ...w,
+    _count: {
+      ...w._count,
+      users: userCountMap.get(w.id) ?? 0,
+    },
+  }));
 }
 
 export async function createWarehouse({
@@ -38,38 +54,34 @@ export async function createWarehouse({
     throw new Error("Warehouse code must be 2-10 alphanumeric characters (no spaces).");
   }
 
-  const warehouse = await db.$transaction(async (tx) => {
-    const clash = await tx.warehouse.findUnique({ where: { code: normalisedCode } });
-    if (clash) {
-      throw new Error(`A warehouse with code '${normalisedCode}' already exists.`);
-    }
+  const clash = await inventoryDb.warehouse.findUnique({ where: { code: normalisedCode } });
+  if (clash) {
+    throw new Error(`A warehouse with code '${normalisedCode}' already exists.`);
+  }
 
-    const created = await tx.warehouse.create({
-      data: {
-        name: name.trim(),
-        code: normalisedCode,
-        location: location?.trim() || null,
-        address: address?.trim() || null,
-        status,
-      },
-    });
+  const created = await inventoryDb.warehouse.create({
+    data: {
+      name: name.trim(),
+      code: normalisedCode,
+      location: location?.trim() || null,
+      address: address?.trim() || null,
+      status,
+    },
+  });
 
-    await tx.auditLog.create({
-      data: {
-        action: "CREATE_WAREHOUSE",
-        entity: "Warehouse",
-        entityId: created.id,
-        userId: createdById || null,
-        newValue: { name: created.name, code: created.code, status },
-        meta: { performedBy: createdByName || "Super Admin" },
-      },
-    });
-
-    return created;
-  }, WAREHOUSE_TX_OPTIONS);
+  await db.auditLog.create({
+    data: {
+      action: "CREATE_WAREHOUSE",
+      entity: "Warehouse",
+      entityId: created.id,
+      userId: createdById || null,
+      newValue: { name: created.name, code: created.code, status },
+      meta: { performedBy: createdByName || "Super Admin" },
+    },
+  });
 
   await invalidateCache("warehouses:*");
-  return warehouse;
+  return created;
 }
 
 export async function updateWarehouse({
@@ -89,13 +101,12 @@ export async function updateWarehouse({
   updatedById?: string | null;
   updatedByName?: string;
 }) {
-  const existing = await db.warehouse.findUnique({ where: { id } });
+  const existing = await inventoryDb.warehouse.findUnique({ where: { id } });
   if (!existing) throw new Error("Warehouse not found.");
 
-  const updated = await db.warehouse.update({
+  const updated = await inventoryDb.warehouse.update({
     where: { id },
     data: {
-      // Code is immutable as it is referenced in inventory records
       ...(name !== undefined ? { name: name.trim() } : {}),
       ...(location !== undefined ? { location: location?.trim() || null } : {}),
       ...(address !== undefined ? { address: address?.trim() || null } : {}),
@@ -128,19 +139,19 @@ export async function deleteWarehouse({
   performedById?: string | null;
   performedByName?: string;
 }) {
-  const existing = await db.warehouse.findUnique({ where: { id } });
+  const existing = await inventoryDb.warehouse.findUnique({ where: { id } });
   if (!existing) throw new Error("Warehouse not found.");
 
   // Check dependencies before deleting
   const [inventoriesCount, stockBlocksCount, shipmentsCount, usersCount] = await Promise.all([
-    db.inventory.count({ where: { warehouseId: id } }),
-    db.stockBlock.count({
+    inventoryDb.inventory.count({ where: { warehouseId: id } }),
+    inventoryDb.stockBlock.count({
       where: {
         warehouseId: id,
         status: { notIn: ["CANCELLED", "RELEASED", "DELIVERED", "REJECTED", "EXPIRED"] },
       },
     }),
-    db.shipment.count({
+    inventoryDb.shipment.count({
       where: {
         warehouseId: id,
         status: { notIn: ["DELIVERED", "CANCELLED"] },
@@ -162,7 +173,7 @@ export async function deleteWarehouse({
     throw new Error(`Cannot delete warehouse: assigned to ${usersCount} users.`);
   }
 
-  const deleted = await db.warehouse.delete({ where: { id } });
+  const deleted = await inventoryDb.warehouse.delete({ where: { id } });
 
   await db.auditLog.create({
     data: {
@@ -171,7 +182,6 @@ export async function deleteWarehouse({
       entityId: id,
       userId: performedById || null,
       oldValue: { name: existing.name, code: existing.code },
-      newValue: Prisma.DbNull,
       meta: { performedBy: performedByName || "Super Admin" },
     },
   });

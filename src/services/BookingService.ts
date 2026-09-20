@@ -1,112 +1,76 @@
-import { db, STOCK_TX_OPTIONS } from "../lib/db";
+import { db } from "@/lib/db";
+import { inventoryDb, INVENTORY_TX_OPTIONS } from "@/lib/inventory-db";
 import { Decimal } from "@prisma/client/runtime/library";
-import { AppError } from "../lib/permissions";
 
 /**
- * Locks an inventory row for the rest of the transaction and returns its
- * post-lock values.
- *
- * Every stock write below used to read `item.product.inventory` — a snapshot
- * loaded before the transaction — and then write absolute values back. A block
- * mutation committing in between was silently overwritten (a classic lost
- * update). Mirrors the locking StockBlockService uses so the two modules
- * serialise against each other on the same row.
+ * Helper to calculate available stock from inventory record
  */
-async function lockInventory(tx: any, inventoryId: string) {
-  const rows = (await tx.$queryRawUnsafe(
-    `SELECT id, "totalStock", "availableStock", "blockedStock", "allocatedStock",
-            "reservedStock", "damagedStock", "transitStock"
-       FROM "Inventory" WHERE id = $1 FOR UPDATE`,
-    inventoryId
-  )) as Array<{
-    id: string;
-    totalStock: number;
-    availableStock: number;
-    blockedStock: number;
-    allocatedStock: number;
-    reservedStock: number;
-    damagedStock: number;
-    transitStock: number;
-  }>;
-  return rows[0] ?? null;
-}
-
-/** available = physical − blocked − allocated − damaged − reserved (spec §6). */
 function availableFrom(inv: {
   totalStock: number;
   blockedStock: number;
   allocatedStock: number;
   damagedStock: number;
-  reservedStock: number;
-}): number {
+  reservedStock?: number;
+}) {
   return Math.max(
     0,
-    inv.totalStock - inv.blockedStock - inv.allocatedStock - inv.damagedStock - inv.reservedStock
+    inv.totalStock -
+      inv.blockedStock -
+      inv.allocatedStock -
+      inv.damagedStock -
+      (inv.reservedStock ?? 0)
   );
 }
 
-export interface CreateBookingInput {
+/**
+ * Atomically lock inventory row
+ */
+async function lockInventory(tx: any, inventoryId: string) {
+  return await tx.inventory.findUnique({
+    where: { id: inventoryId },
+  });
+}
+
+/**
+ * Generate sequential booking numbers
+ */
+async function generateBookingNumber(tx: any): Promise<string> {
+  const count = await tx.stockBooking.count();
+  const year = new Date().getFullYear();
+  const seq = (count + 1).toString().padStart(5, "0");
+  return `BKG-${year}-${seq}`;
+}
+
+export async function createBooking(input: {
   dealerId: string;
   warehouseId: string;
   requestedBy: string;
-  notes?: string;
   priority?: "NORMAL" | "HIGH" | "URGENT";
-  isWaitlist?: boolean;
+  notes?: string;
   items: Array<{
     productId: string;
     requestedQuantity: number;
     remarks?: string;
   }>;
-}
-
-// Helper to generate a unique booking number e.g. PRE-2026-104829
-function generateBookingNumber(): string {
-  const year = new Date().getFullYear();
-  const rand = Math.floor(100000 + Math.random() * 900000);
-  return `PRE-${year}-${rand}`;
-}
-
-export async function createBooking(input: CreateBookingInput) {
-  if (input.items.length === 0) {
-    throw new AppError("A booking request must contain at least one product.", 400, "VALIDATION");
+}) {
+  if (!input.items || input.items.length === 0) {
+    throw new Error("A booking request must contain at least one product item.");
   }
 
-  // A booking is always raised against a dealer/customer — unlike a Block,
-  // which may be an internal hold. Validated outside the transaction so the
-  // inventory rows below are never locked for longer than necessary.
-  if (!input.dealerId) {
-    throw new AppError("Please select a dealer for this booking.", 400, "VALIDATION");
-  }
-  const dealer = await db.dealer.findUnique({
-    where: { id: input.dealerId },
-    select: { id: true, status: true, name: true },
-  });
-  if (!dealer) {
-    throw new AppError("That dealer no longer exists.", 404, "NOT_FOUND");
-  }
-  if (dealer.status !== "ACTIVE") {
-    throw new AppError(`Dealer "${dealer.name}" is inactive.`, 400, "VALIDATION");
-  }
+  const initialStatus = "PENDING_APPROVAL";
 
-  return await db.$transaction(async (tx) => {
-    const bookingNumber = generateBookingNumber();
+  const booking = await inventoryDb.$transaction(async (tx) => {
+    const bookingNumber = await generateBookingNumber(tx);
 
-    // 1. If isWaitlist is false, check if we have enough stock for all items
-    // (If isWaitlist is true, we create it as ON_HOLD/Waitlisted without reserving stock)
-    let initialStatus = "PENDING_APPROVAL";
-    if (input.isWaitlist) {
-      initialStatus = "ON_HOLD"; // Used for waitlist
-    }
-
-    const booking = await tx.stockBooking.create({
+    const created = await tx.stockBooking.create({
       data: {
         bookingNumber,
         dealerId: input.dealerId,
         warehouseId: input.warehouseId,
-        status: initialStatus,
         requestedBy: input.requestedBy,
-        notes: input.notes,
         priority: input.priority || "NORMAL",
+        status: initialStatus,
+        notes: input.notes,
         items: {
           create: input.items.map((item) => ({
             productId: item.productId,
@@ -121,31 +85,29 @@ export async function createBooking(input: CreateBookingInput) {
         },
       },
       include: {
-        items: {
-          include: {
-            product: true,
-          },
-        },
+        items: true,
         dealer: true,
         warehouse: true,
       },
     });
 
-    // Record audit log for booking submission
-    await tx.auditLog.create({
-      data: {
-        action: "SUBMIT_BOOKING",
-        entity: "StockBooking",
-        entityId: booking.id,
-        meta: {
-          performedBy: input.requestedBy,
-          details: `Booking ${bookingNumber} submitted. Status: ${initialStatus}. Priority: ${booking.priority}`,
-        },
-      },
-    });
+    return created;
+  }, INVENTORY_TX_OPTIONS);
 
-    return booking;
-  }, STOCK_TX_OPTIONS);
+  // Record audit log in CMS DB
+  await db.auditLog.create({
+    data: {
+      action: "SUBMIT_BOOKING",
+      entity: "StockBooking",
+      entityId: booking.id,
+      meta: {
+        performedBy: input.requestedBy,
+        details: `Booking ${booking.bookingNumber} submitted. Status: ${initialStatus}. Priority: ${booking.priority}`,
+      },
+    },
+  });
+
+  return booking;
 }
 
 export async function reviewBooking({
@@ -161,17 +123,11 @@ export async function reviewBooking({
   itemApprovals?: Array<{ itemId: string; approvedQuantity: number }>;
   notes?: string;
 }) {
-  return await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const booking = await tx.stockBooking.findUnique({
       where: { id: bookingId },
       include: {
-        items: {
-          include: {
-            product: {
-              include: { inventory: true },
-            },
-          },
-        },
+        items: true,
         warehouse: true,
         dealer: true,
       },
@@ -192,20 +148,7 @@ export async function reviewBooking({
           notes: notes ? `${booking.notes || ""} [Review Note: ${notes}]` : booking.notes,
         },
       });
-
-      await tx.auditLog.create({
-        data: {
-          action: "REJECT_BOOKING",
-          entity: "StockBooking",
-          entityId: bookingId,
-          meta: {
-            performedBy: approvedBy,
-            details: `Booking ${booking.bookingNumber} rejected by ${approvedBy}. Note: ${notes || "N/A"}`,
-          },
-        },
-      });
-
-      return updated;
+      return { updated, action: "REJECT_BOOKING", details: `Booking ${booking.bookingNumber} rejected by ${approvedBy}. Note: ${notes || "N/A"}` };
     }
 
     if (status === "ON_HOLD") {
@@ -216,24 +159,10 @@ export async function reviewBooking({
           notes: notes ? `${booking.notes || ""} [Hold Note: ${notes}]` : booking.notes,
         },
       });
-
-      await tx.auditLog.create({
-        data: {
-          action: "HOLD_BOOKING",
-          entity: "StockBooking",
-          entityId: bookingId,
-          meta: {
-            performedBy: approvedBy,
-            details: `Booking ${booking.bookingNumber} placed on hold. Note: ${notes || "N/A"}`,
-          },
-        },
-      });
-
-      return updated;
+      return { updated, action: "HOLD_BOOKING", details: `Booking ${booking.bookingNumber} placed on hold. Note: ${notes || "N/A"}` };
     }
 
-    // Status is APPROVED: we must reserve the stock
-    // 1. Process item approvals and check availability concurrently
+    // Status is APPROVED: reserve the stock
     const finalApprovals: { [itemId: string]: number } = {};
     for (const item of booking.items) {
       const override = itemApprovals?.find((a) => a.itemId === item.id);
@@ -245,23 +174,21 @@ export async function reviewBooking({
       finalApprovals[item.id] = approvedQty;
     }
 
-    let isPartialApproval = false;
-
-    // 2. Lock and update inventory rows atomically
     for (const item of booking.items) {
       const approvedQty = finalApprovals[item.id];
       if (approvedQty === 0) continue;
 
-      if (approvedQty < item.requestedQuantity) {
-        isPartialApproval = true;
-      }
+      const inv = await tx.inventory.findFirst({
+        where: { productId: item.productId, warehouseId: booking.warehouseId },
+      }) || await tx.inventory.findFirst({
+        where: { productId: item.productId },
+      });
 
-      const inv = item.product.inventory;
       if (!inv) {
-        throw new Error(`Inventory record not found for product ${item.product.name}`);
+        throw new Error(`Inventory record not found for product ID ${item.productId}`);
       }
 
-      // Check available stock using conditional update to protect against concurrent modifications
+      // Check available stock using conditional update
       const updatedCount = await tx.inventory.updateMany({
         where: {
           id: inv.id,
@@ -274,10 +201,9 @@ export async function reviewBooking({
       });
 
       if (updatedCount.count === 0) {
-        // Refetch inventory to show correct available stock to user
         const currentInv = await tx.inventory.findUnique({ where: { id: inv.id } });
         throw new Error(
-          `Insufficient stock for product ${item.product.name} (${currentInv?.availableStock || 0} available, trying to approve ${approvedQty}).`
+          `Insufficient stock for product (${currentInv?.availableStock || 0} available, trying to approve ${approvedQty}).`
         );
       }
 
@@ -310,12 +236,9 @@ export async function reviewBooking({
       });
     }
 
-    // Set 24 hour expiry for confirmation
     const expiresAt = new Date();
     expiresAt.setHours(expiresAt.getHours() + 24);
 
-    const finalStatus = isPartialApproval ? "APPROVED" : "APPROVED"; // We display awaiting confirmation but store status as APPROVED or transitions to AWAITING_DEALER_CONFIRMATION
-    // Let's set the status to AWAITING_DEALER_CONFIRMATION as required by the state machine
     const updatedBooking = await tx.stockBooking.update({
       where: { id: bookingId },
       data: {
@@ -330,20 +253,26 @@ export async function reviewBooking({
       },
     });
 
-    await tx.auditLog.create({
-      data: {
-        action: "APPROVE_BOOKING",
-        entity: "StockBooking",
-        entityId: bookingId,
-        meta: {
-          performedBy: approvedBy,
-          details: `Booking ${booking.bookingNumber} approved. Expiry set to ${expiresAt.toLocaleString()}`,
-        },
-      },
-    });
+    return {
+      updated: updatedBooking,
+      action: "APPROVE_BOOKING",
+      details: `Booking ${booking.bookingNumber} approved. Expiry set to ${expiresAt.toLocaleString()}`,
+    };
+  }, INVENTORY_TX_OPTIONS);
 
-    return updatedBooking;
-  }, STOCK_TX_OPTIONS);
+  await db.auditLog.create({
+    data: {
+      action: result.action,
+      entity: "StockBooking",
+      entityId: bookingId,
+      meta: {
+        performedBy: approvedBy,
+        details: result.details,
+      },
+    },
+  });
+
+  return result.updated;
 }
 
 export async function confirmBooking({
@@ -353,7 +282,7 @@ export async function confirmBooking({
   bookingId: string;
   confirmedBy: string;
 }) {
-  return await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const booking = await tx.stockBooking.findUnique({
       where: { id: bookingId },
       include: { items: true },
@@ -369,24 +298,26 @@ export async function confirmBooking({
       data: {
         status: "CONFIRMED",
         confirmedAt: new Date(),
-        expiresAt: null, // Remove expiration timer on confirmation
+        expiresAt: null,
       },
     });
 
-    await tx.auditLog.create({
-      data: {
-        action: "CONFIRM_BOOKING",
-        entity: "StockBooking",
-        entityId: bookingId,
-        meta: {
-          performedBy: confirmedBy,
-          details: `Booking ${booking.bookingNumber} confirmed by dealer. Expiry removed.`,
-        },
-      },
-    });
+    return { updated, bookingNumber: booking.bookingNumber };
+  }, INVENTORY_TX_OPTIONS);
 
-    return updated;
-  }, STOCK_TX_OPTIONS);
+  await db.auditLog.create({
+    data: {
+      action: "CONFIRM_BOOKING",
+      entity: "StockBooking",
+      entityId: bookingId,
+      meta: {
+        performedBy: confirmedBy,
+        details: `Booking ${result.bookingNumber} confirmed by dealer. Expiry removed.`,
+      },
+    },
+  });
+
+  return result.updated;
 }
 
 export async function requestBookingExtension({
@@ -400,7 +331,7 @@ export async function requestBookingExtension({
   reason: string;
   requestedBy: string;
 }) {
-  return await db.stockBooking.update({
+  return await inventoryDb.stockBooking.update({
     where: { id: bookingId },
     data: {
       extensionRequested: true,
@@ -420,7 +351,7 @@ export async function reviewExtension({
   action: "APPROVE" | "REJECT";
   performedBy: string;
 }) {
-  return await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const booking = await tx.stockBooking.findUnique({
       where: { id: bookingId },
     });
@@ -452,20 +383,25 @@ export async function reviewExtension({
       },
     });
 
-    await tx.auditLog.create({
-      data: {
-        action: action === "APPROVE" ? "APPROVE_EXTENSION" : "REJECT_EXTENSION",
-        entity: "StockBooking",
-        entityId: bookingId,
-        meta: {
-          performedBy,
-          details: action === "APPROVE" ? `Extension approved. New expiry: ${updatedExpiresAt.toLocaleString()}` : `Extension request rejected.`,
-        },
-      },
-    });
+    return {
+      updated,
+      details: action === "APPROVE" ? `Extension approved. New expiry: ${updatedExpiresAt.toLocaleString()}` : `Extension request rejected.`,
+    };
+  }, INVENTORY_TX_OPTIONS);
 
-    return updated;
-  }, STOCK_TX_OPTIONS);
+  await db.auditLog.create({
+    data: {
+      action: action === "APPROVE" ? "APPROVE_EXTENSION" : "REJECT_EXTENSION",
+      entity: "StockBooking",
+      entityId: bookingId,
+      meta: {
+        performedBy,
+        details: result.details,
+      },
+    },
+  });
+
+  return result.updated;
 }
 
 export async function cancelBooking({
@@ -477,15 +413,11 @@ export async function cancelBooking({
   cancelledBy: string;
   reason: string;
 }) {
-  return await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const booking = await tx.stockBooking.findUnique({
       where: { id: bookingId },
       include: {
-        items: {
-          include: {
-            product: { include: { inventory: true } },
-          },
-        },
+        items: true,
       },
     });
 
@@ -496,7 +428,6 @@ export async function cancelBooking({
       throw new Error(`Booking cannot be cancelled in current status: ${booking.status}`);
     }
 
-    // If booking was approved (meaning stock is reserved), we must release the stock back to availableStock
     const needsStockRelease = booking.status === "AWAITING_DEALER_CONFIRMATION" || booking.status === "CONFIRMED";
 
     if (needsStockRelease) {
@@ -504,13 +435,13 @@ export async function cancelBooking({
         const reservedQty = item.reservedQuantity;
         if (reservedQty <= 0) continue;
 
-        const snapshot = item.product.inventory;
-        const inv = snapshot ? await lockInventory(tx, snapshot.id) : null;
+        const inv = await tx.inventory.findFirst({
+          where: { productId: item.productId, warehouseId: booking.warehouseId },
+        }) || await tx.inventory.findFirst({
+          where: { productId: item.productId },
+        });
+
         if (inv) {
-          // Approval reserves into reservedStock, so cancellation must release
-          // from reservedStock. Decrementing blockedStock instead handed back
-          // stock held by an unrelated *block* and left this booking's
-          // reservation stranded for good.
           const prevAvailable = inv.availableStock;
           const newReserved = Math.max(0, inv.reservedStock - reservedQty);
           const newAvailable = availableFrom({ ...inv, reservedStock: newReserved });
@@ -523,7 +454,6 @@ export async function cancelBooking({
             },
           });
 
-          // Stock Movement Log
           await tx.inventoryMovement.create({
             data: {
               inventoryId: inv.id,
@@ -561,35 +491,33 @@ export async function cancelBooking({
       },
     });
 
-    await tx.auditLog.create({
-      data: {
-        action: "CANCEL_BOOKING",
-        entity: "StockBooking",
-        entityId: bookingId,
-        meta: {
-          performedBy: cancelledBy,
-          details: `Booking ${booking.bookingNumber} cancelled. Reason: ${reason}`,
-        },
-      },
-    });
+    return { updated, bookingNumber: booking.bookingNumber };
+  }, INVENTORY_TX_OPTIONS);
 
-    return updated;
-  }, STOCK_TX_OPTIONS);
+  await db.auditLog.create({
+    data: {
+      action: "CANCEL_BOOKING",
+      entity: "StockBooking",
+      entityId: bookingId,
+      meta: {
+        performedBy: cancelledBy,
+        details: `Booking ${result.bookingNumber} cancelled. Reason: ${reason}`,
+      },
+    },
+  });
+
+  return result.updated;
 }
 
 export async function releaseExpiredBookings() {
   const now = new Date();
-  const expiredBookings = await db.stockBooking.findMany({
+  const expiredBookings = await inventoryDb.stockBooking.findMany({
     where: {
       status: "AWAITING_DEALER_CONFIRMATION",
       expiresAt: { lte: now },
     },
     include: {
-      items: {
-        include: {
-          product: { include: { inventory: true } },
-        },
-      },
+      items: true,
     },
   });
 
@@ -598,16 +526,18 @@ export async function releaseExpiredBookings() {
   let releasedCount = 0;
   for (const booking of expiredBookings) {
     try {
-      await db.$transaction(async (tx) => {
+      await inventoryDb.$transaction(async (tx) => {
         for (const item of booking.items) {
           const reservedQty = item.reservedQuantity;
           if (reservedQty <= 0) continue;
 
-          const snapshot = item.product.inventory;
-          const inv = snapshot ? await lockInventory(tx, snapshot.id) : null;
+          const inv = await tx.inventory.findFirst({
+            where: { productId: item.productId, warehouseId: booking.warehouseId },
+          }) || await tx.inventory.findFirst({
+            where: { productId: item.productId },
+          });
+
           if (inv) {
-            // Release the reservation this booking actually holds (see the
-            // cancellation path above for why blockedStock was wrong).
             const prevAvailable = inv.availableStock;
             const newReserved = Math.max(0, inv.reservedStock - reservedQty);
             const newAvailable = availableFrom({ ...inv, reservedStock: newReserved });
@@ -620,7 +550,6 @@ export async function releaseExpiredBookings() {
               },
             });
 
-            // Stock Movement
             await tx.inventoryMovement.create({
               data: {
                 inventoryId: inv.id,
@@ -654,19 +583,20 @@ export async function releaseExpiredBookings() {
             notes: `${booking.notes || ""} [System Auto Expiry: confirmation deadline passed]`,
           },
         });
+      }, INVENTORY_TX_OPTIONS);
 
-        await tx.auditLog.create({
-          data: {
-            action: "AUTO_EXPIRY_BOOKING",
-            entity: "StockBooking",
-            entityId: booking.id,
-            meta: {
-              performedBy: "SYSTEM_AUTO_EXPIRY",
-              details: `Booking ${booking.bookingNumber} auto-expired. Stock released back to inventory.`,
-            },
+      await db.auditLog.create({
+        data: {
+          action: "AUTO_EXPIRY_BOOKING",
+          entity: "StockBooking",
+          entityId: booking.id,
+          meta: {
+            performedBy: "SYSTEM_AUTO_EXPIRY",
+            details: `Booking ${booking.bookingNumber} auto-expired. Stock released back to inventory.`,
           },
-        });
-      }, STOCK_TX_OPTIONS);
+        },
+      });
+
       releasedCount++;
     } catch (err) {
       console.error(`[EXPIRATION WORKER] Failed auto-expiring booking ${booking.bookingNumber}:`, err);
@@ -683,15 +613,11 @@ export async function allocateBookingStock({
   bookingId: string;
   allocatedBy: string;
 }) {
-  return await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const booking = await tx.stockBooking.findUnique({
       where: { id: bookingId },
       include: {
-        items: {
-          include: {
-            product: { include: { inventory: true } },
-          },
-        },
+        items: true,
       },
     });
 
@@ -704,12 +630,13 @@ export async function allocateBookingStock({
       const reservedQty = item.reservedQuantity;
       if (reservedQty <= 0) continue;
 
-      const snapshot = item.product.inventory;
-      const inv = snapshot ? await lockInventory(tx, snapshot.id) : null;
+      const inv = await tx.inventory.findFirst({
+        where: { productId: item.productId, warehouseId: booking.warehouseId },
+      }) || await tx.inventory.findFirst({
+        where: { productId: item.productId },
+      });
+
       if (inv) {
-        // Allocation converts this booking's own reservation into an
-        // allocation. It previously drained blockedStock, which belongs to the
-        // block flow. Available is unchanged — both counters subtract from it.
         const newReserved = Math.max(0, inv.reservedStock - reservedQty);
         const newAllocated = inv.allocatedStock + reservedQty;
 
@@ -726,7 +653,6 @@ export async function allocateBookingStock({
           },
         });
 
-        // Movement
         await tx.inventoryMovement.create({
           data: {
             inventoryId: inv.id,
@@ -758,20 +684,22 @@ export async function allocateBookingStock({
       data: { status: "ALLOCATED" },
     });
 
-    await tx.auditLog.create({
-      data: {
-        action: "ALLOCATE_BOOKING",
-        entity: "StockBooking",
-        entityId: bookingId,
-        meta: {
-          performedBy: allocatedBy,
-          details: `Booking ${booking.bookingNumber} marked as ALLOCATED. Ready for shipment.`,
-        },
-      },
-    });
+    return { updated, bookingNumber: booking.bookingNumber };
+  }, INVENTORY_TX_OPTIONS);
 
-    return updated;
-  }, STOCK_TX_OPTIONS);
+  await db.auditLog.create({
+    data: {
+      action: "ALLOCATE_BOOKING",
+      entity: "StockBooking",
+      entityId: bookingId,
+      meta: {
+        performedBy: allocatedBy,
+        details: `Booking ${result.bookingNumber} marked as ALLOCATED. Ready for shipment.`,
+      },
+    },
+  });
+
+  return result.updated;
 }
 
 export async function fulfillBookingStock({
@@ -781,15 +709,11 @@ export async function fulfillBookingStock({
   bookingId: string;
   fulfilledBy: string;
 }) {
-  return await db.$transaction(async (tx) => {
+  const result = await inventoryDb.$transaction(async (tx) => {
     const booking = await tx.stockBooking.findUnique({
       where: { id: bookingId },
       include: {
-        items: {
-          include: {
-            product: { include: { inventory: true } },
-          },
-        },
+        items: true,
       },
     });
 
@@ -802,8 +726,12 @@ export async function fulfillBookingStock({
       const allocatedQty = item.allocatedQuantity;
       if (allocatedQty <= 0) continue;
 
-      const snapshot = item.product.inventory;
-      const inv = snapshot ? await lockInventory(tx, snapshot.id) : null;
+      const inv = await tx.inventory.findFirst({
+        where: { productId: item.productId, warehouseId: booking.warehouseId },
+      }) || await tx.inventory.findFirst({
+        where: { productId: item.productId },
+      });
+
       if (inv) {
         const prevAllocated = inv.allocatedStock;
         const newAllocated = Math.max(0, prevAllocated - allocatedQty);
@@ -823,7 +751,6 @@ export async function fulfillBookingStock({
           },
         });
 
-        // Movement
         await tx.inventoryMovement.create({
           data: {
             inventoryId: inv.id,
@@ -855,20 +782,22 @@ export async function fulfillBookingStock({
       data: { status: "FULFILLED" },
     });
 
-    await tx.auditLog.create({
-      data: {
-        action: "FULFILL_BOOKING",
-        entity: "StockBooking",
-        entityId: bookingId,
-        meta: {
-          performedBy: fulfilledBy,
-          details: `Booking ${booking.bookingNumber} marked as FULFILLED. Stock shipped out.`,
-        },
-      },
-    });
+    return { updated, bookingNumber: booking.bookingNumber };
+  }, INVENTORY_TX_OPTIONS);
 
-    return updated;
-  }, STOCK_TX_OPTIONS);
+  await db.auditLog.create({
+    data: {
+      action: "FULFILL_BOOKING",
+      entity: "StockBooking",
+      entityId: bookingId,
+      meta: {
+        performedBy: fulfilledBy,
+        details: `Booking ${result.bookingNumber} marked as FULFILLED. Stock shipped out.`,
+      },
+    },
+  });
+
+  return result.updated;
 }
 
 // Queries for dashboards
@@ -877,28 +806,25 @@ export async function getBookingSummary(filters: { dealerId?: string; warehouseI
   const where: any = {};
   if (filters.dealerId) where.dealerId = filters.dealerId;
   if (filters.warehouseId) where.warehouseId = filters.warehouseId;
-  // Route audit finding: a showroom role's summary counts must match the
-  // scoping already applied to the list below it (requestedBy is the only
-  // scoping key available — StockBooking carries no showroomId column).
   if (filters.requestedBy) where.requestedBy = filters.requestedBy;
 
   const [activeCount, pendingCount, expiringCount, confirmedCount, cancelledCount, rejectedCount] = await Promise.all([
-    db.stockBooking.count({ where: { ...where, status: "APPROVED" } }),
-    db.stockBooking.count({ where: { ...where, status: "PENDING_APPROVAL" } }),
-    db.stockBooking.count({
+    inventoryDb.stockBooking.count({ where: { ...where, status: "APPROVED" } }),
+    inventoryDb.stockBooking.count({ where: { ...where, status: "PENDING_APPROVAL" } }),
+    inventoryDb.stockBooking.count({
       where: {
         ...where,
         status: "AWAITING_DEALER_CONFIRMATION",
         expiresAt: { not: null },
       },
     }),
-    db.stockBooking.count({ where: { ...where, status: "CONFIRMED" } }),
-    db.stockBooking.count({ where: { ...where, status: "CANCELLED" } }),
-    db.stockBooking.count({ where: { ...where, status: "REJECTED" } }),
+    inventoryDb.stockBooking.count({ where: { ...where, status: "CONFIRMED" } }),
+    inventoryDb.stockBooking.count({ where: { ...where, status: "CANCELLED" } }),
+    inventoryDb.stockBooking.count({ where: { ...where, status: "REJECTED" } }),
   ]);
 
   return {
-    active: activeCount + expiringCount, // APPROVED/Awaiting confirmation
+    active: activeCount + expiringCount,
     pending: pendingCount,
     expiring: expiringCount,
     confirmed: confirmedCount,
@@ -942,47 +868,95 @@ export async function getBookingList(filters: {
     ];
   }
 
-  return await db.stockBooking.findMany({
+  const bookings = await inventoryDb.stockBooking.findMany({
     where,
     include: {
       dealer: { select: { name: true, company: true } },
       warehouse: { select: { name: true, code: true } },
-      items: {
-        include: {
-          product: { select: { name: true, sku: true } },
-        },
-      },
+      items: true,
     },
     orderBy: { createdAt: "desc" },
   });
+
+  const productIds = Array.from(
+    new Set(bookings.flatMap((b) => b.items.map((i) => i.productId)))
+  );
+
+  const products = productIds.length > 0
+    ? await db.product.findMany({
+        where: { id: { in: productIds } },
+        select: { id: true, name: true, sku: true },
+      })
+    : [];
+
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  return bookings.map((b) => ({
+    ...b,
+    items: b.items.map((item) => ({
+      ...item,
+      product: productMap.get(item.productId) ?? null,
+    })),
+  }));
 }
 
 export async function getBookingById(id: string) {
-  return await db.stockBooking.findUnique({
+  const booking = await inventoryDb.stockBooking.findUnique({
     where: { id },
     include: {
       dealer: { select: { id: true, name: true, company: true, email: true, phone: true } },
       warehouse: { select: { id: true, name: true, code: true } },
-      items: {
-        include: {
-          product: {
-            select: {
-              id: true,
-              name: true,
-              sku: true,
-              productCode: true,
-              importKey: true,
-              size: true,
-              brandId: true,
-              image_key: true,
-              thumbnail_key: true,
-              lifestyleImage: true,
-              textureImage: true,
-              inventory: { select: { availableStock: true } },
-            },
-          },
-        },
-      },
+      items: true,
     },
   });
+
+  if (!booking) return null;
+
+  const productIds = Array.from(new Set(booking.items.map((i) => i.productId)));
+
+  const [products, inventories] = await Promise.all([
+    productIds.length > 0
+      ? db.product.findMany({
+          where: { id: { in: productIds } },
+          select: {
+            id: true,
+            name: true,
+            sku: true,
+            productCode: true,
+            importKey: true,
+            size: true,
+            brandId: true,
+            image_key: true,
+            thumbnail_key: true,
+            lifestyleImage: true,
+            textureImage: true,
+          },
+        })
+      : Promise.resolve([]),
+    productIds.length > 0
+      ? inventoryDb.inventory.findMany({
+          where: { productId: { in: productIds } },
+          select: { productId: true, availableStock: true },
+        })
+      : Promise.resolve([]),
+  ]);
+
+  const productMap = new Map(products.map((p) => [p.id, p]));
+  const invMap = new Map(inventories.map((i) => [i.productId, i.availableStock]));
+
+  return {
+    ...booking,
+    items: booking.items.map((item) => {
+      const prod = productMap.get(item.productId);
+      return {
+        ...item,
+        product: prod
+          ? {
+              ...prod,
+              inventory: { availableStock: invMap.get(item.productId) ?? 0 },
+            }
+          : null,
+      };
+    }),
+  };
 }

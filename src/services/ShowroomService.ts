@@ -1,4 +1,5 @@
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { invalidateCache } from "@/lib/redis";
 import { Prisma } from "@prisma/client";
 
@@ -17,13 +18,36 @@ async function generateUniqueSlug(name: string, excludeId?: string): Promise<str
 }
 
 export async function listShowrooms() {
-  return db.showroom.findMany({
-    where: { deletedAt: null },
-    orderBy: { sortOrder: "asc" },
-    include: {
-      _count: { select: { dealers: true, users: true, bookings: true } },
+  const [showrooms, dealerGroups] = await Promise.all([
+    db.showroom.findMany({
+      where: { deletedAt: null },
+      orderBy: { sortOrder: "asc" },
+      include: {
+        _count: { select: { users: true, bookings: true } },
+      },
+    }),
+    inventoryDb.dealer.groupBy({
+      by: ["showroomId"],
+      _count: { id: true },
+      where: { showroomId: { not: null } },
+    }),
+  ]);
+
+  const dealerCountMap = new Map<string, number>();
+  for (const group of dealerGroups) {
+    if (group.showroomId) {
+      dealerCountMap.set(group.showroomId, group._count.id);
+    }
+  }
+
+  return showrooms.map((s) => ({
+    ...s,
+    _count: {
+      users: s._count?.users ?? 0,
+      bookings: s._count?.bookings ?? 0,
+      dealers: dealerCountMap.get(s.id) ?? 0,
     },
-  });
+  }));
 }
 
 export async function createShowroom({
@@ -202,9 +226,9 @@ export async function deleteShowroom({
   // Check dependencies
   const [usersCount, dealersCount, bookingsCount, stockBlocksCount] = await Promise.all([
     db.user.count({ where: { showroomId: id } }),
-    db.dealer.count({ where: { showroomId: id } }),
+    inventoryDb.dealer.count({ where: { showroomId: id } }),
     db.booking.count({ where: { showroomId: id } }),
-    db.stockBlock.count({
+    inventoryDb.stockBlock.count({
       where: {
         showroomId: id,
         status: { notIn: ["CANCELLED", "RELEASED", "DELIVERED", "REJECTED", "EXPIRED"] },

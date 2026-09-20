@@ -1,6 +1,7 @@
 "use server";
 
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { revalidatePath } from "next/cache";
 import { cookies } from "next/headers";
 
@@ -738,7 +739,7 @@ export async function advanceProcurementStatusAction(
     const user = await requireUser();
     const updated = await advanceProcurementStatus({
       shipmentId,
-      status,
+      targetStatus: status,
       performedBy: user.name,
       performedById: user.userId,
       role: user.role,
@@ -794,12 +795,12 @@ export async function getDealersAndWarehousesAction() {
   if (!session) return { dealers: [], warehouses: [], showrooms: [], session: null };
 
   const [dealers, warehouses, showrooms] = await Promise.all([
-    db.dealer.findMany({
+    inventoryDb.dealer.findMany({
       where: { status: "ACTIVE" },
       select: { id: true, dealerId: true, name: true },
       orderBy: { name: "asc" },
     }),
-    db.warehouse.findMany({ select: { id: true, name: true, code: true }, orderBy: { name: "asc" } }),
+    inventoryDb.warehouse.findMany({ select: { id: true, name: true, code: true }, orderBy: { name: "asc" } }),
     db.showroom.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } }),
   ]);
 
@@ -971,34 +972,55 @@ async function requireReportAccess() {
 
 export async function getInventoryReportDataAction() {
   await requireReportAccess();
-  return db.inventory.findMany({
+  const rows = await inventoryDb.inventory.findMany({
     select: {
       id: true,
+      productId: true,
       totalStock: true,
       availableStock: true,
       blockedStock: true,
       transitStock: true,
       damagedStock: true,
       stockStatus: true,
-      product: { select: { name: true, sku: true, size: true, brand: { select: { name: true } } } },
       warehouse: { select: { name: true, code: true } },
     },
     take: 5000,
   });
+
+  const productIds = Array.from(new Set(rows.map((r) => r.productId)));
+  const products = await db.product.findMany({
+    where: { id: { in: productIds } },
+    select: { id: true, name: true, sku: true, size: true, brand: { select: { name: true } } },
+  });
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  return rows.map((r) => ({
+    id: r.id,
+    totalStock: r.totalStock,
+    availableStock: r.availableStock,
+    blockedStock: r.blockedStock,
+    transitStock: r.transitStock,
+    damagedStock: r.damagedStock,
+    stockStatus: r.stockStatus,
+    product: productMap.get(r.productId) ? {
+      name: productMap.get(r.productId)!.name,
+      sku: productMap.get(r.productId)!.sku,
+      size: productMap.get(r.productId)!.size,
+      brand: productMap.get(r.productId)!.brand,
+    } : null,
+    warehouse: r.warehouse,
+  }));
 }
 
 export async function getBlocksReportDataAction() {
   const session = await requireReportAccess();
-  // Route audit finding: this export bypassed the showroom scoping every
-  // other block view enforces (blockScopeClause), letting a showroom
-  // role CSV-export blocks from every showroom. Same scope rule as the
-  // /blocks list.
   const where = isShowroomScoped(session.role as Role) ? { showroomId: session.showroomId ?? "__none__" } : {};
-  return db.stockBlock.findMany({
+  const blocks = await inventoryDb.stockBlock.findMany({
     where,
     select: {
       id: true,
       block_number: true,
+      showroomId: true,
       status: true,
       quantity: true,
       shippedQuantity: true,
@@ -1007,39 +1029,86 @@ export async function getBlocksReportDataAction() {
       createdAt: true,
       expiresAt: true,
       dealer: { select: { name: true, dealerId: true } },
-      showroom: { select: { name: true } },
-      inventory: { select: { product: { select: { name: true, sku: true } } } },
+      inventory: { select: { productId: true } },
     },
     orderBy: { createdAt: "desc" },
     take: 5000,
   });
+
+  const productIds = Array.from(new Set(blocks.map((b) => b.inventory?.productId).filter(Boolean) as string[]));
+  const showroomIds = Array.from(new Set(blocks.map((b) => b.showroomId).filter(Boolean) as string[]));
+
+  const [products, showrooms] = await Promise.all([
+    db.product.findMany({
+      where: { id: { in: productIds } },
+      select: { id: true, name: true, sku: true },
+    }),
+    db.showroom.findMany({
+      where: { id: { in: showroomIds } },
+      select: { id: true, name: true },
+    }),
+  ]);
+
+  const productMap = new Map(products.map((p) => [p.id, p]));
+  const showroomMap = new Map(showrooms.map((s) => [s.id, s]));
+
+  return blocks.map((b) => ({
+    id: b.id,
+    block_number: b.block_number,
+    status: b.status,
+    quantity: b.quantity,
+    shippedQuantity: b.shippedQuantity,
+    deliveredQuantity: b.deliveredQuantity,
+    requestedBy: b.requestedBy,
+    createdAt: b.createdAt,
+    expiresAt: b.expiresAt,
+    dealer: b.dealer,
+    showroom: b.showroomId ? showroomMap.get(b.showroomId) ?? null : null,
+    inventory: b.inventory ? {
+      product: productMap.get(b.inventory.productId) ? {
+        name: productMap.get(b.inventory.productId)!.name,
+        sku: productMap.get(b.inventory.productId)!.sku,
+      } : null,
+    } : null,
+  }));
 }
 
 export async function getBookingsReportDataAction() {
   const session = await requireReportAccess();
-  // Same scope rule the /bookings list uses (BookingService keys showroom
-  // roles off requestedBy, since StockBooking has no showroomId column).
   const where = isShowroomScoped(session.role as Role) ? { requestedBy: session.name } : {};
-  return db.stockBooking.findMany({
+  const bookings = await inventoryDb.stockBooking.findMany({
     where,
     include: {
       dealer: { select: { name: true } },
       warehouse: { select: { name: true } },
-      items: { include: { product: { select: { name: true, sku: true } } } },
+      items: true,
     },
     orderBy: { createdAt: "desc" },
     take: 2000,
   });
+
+  const itemProductIds = Array.from(
+    new Set(bookings.flatMap((b) => b.items.map((i) => i.productId)))
+  );
+  const products = await db.product.findMany({
+    where: { id: { in: itemProductIds } },
+    select: { id: true, name: true, sku: true },
+  });
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  return bookings.map((b) => ({
+    ...b,
+    items: b.items.map((item) => ({
+      ...item,
+      product: productMap.get(item.productId) ?? null,
+    })),
+  }));
 }
 
 export async function getMovementsReportDataAction() {
   const session = await requireReportAccess();
-  // Raw stock movements aren't shown per-showroom anywhere in the app (they
-  // carry no showroomId), so rather than a partial/approximate scope this
-  // export is restricted to the same roles that can already see the audit
-  // trail — a showroom role has no scoped view to fall back to here.
   assertPermission(canViewAuditLogs(session.role as Role), "Only a Manager or Super Admin can export stock movements.");
-  return db.inventoryMovement.findMany({
+  const movements = await inventoryDb.inventoryMovement.findMany({
     select: {
       id: true,
       movementType: true,
@@ -1049,12 +1118,34 @@ export async function getMovementsReportDataAction() {
       reason: true,
       performedBy: true,
       createdAt: true,
-      inventory: { select: { product: { select: { name: true, sku: true } } } },
+      inventory: { select: { productId: true } },
       warehouse: { select: { name: true } },
     },
     orderBy: { createdAt: "desc" },
     take: 5000,
   });
+
+  const productIds = Array.from(new Set(movements.map((m) => m.inventory?.productId).filter(Boolean) as string[]));
+  const products = await db.product.findMany({
+    where: { id: { in: productIds } },
+    select: { id: true, name: true, sku: true },
+  });
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  return movements.map((m) => ({
+    id: m.id,
+    movementType: m.movementType,
+    quantity: m.quantity,
+    previousQuantity: m.previousQuantity,
+    newQuantity: m.newQuantity,
+    reason: m.reason,
+    performedBy: m.performedBy,
+    createdAt: m.createdAt,
+    inventory: m.inventory ? {
+      product: productMap.get(m.inventory.productId) ?? null,
+    } : null,
+    warehouse: m.warehouse,
+  }));
 }
 
 // ————————————————————————————————————————————————
@@ -1120,13 +1211,10 @@ export async function globalSearchAction(query: string): Promise<GlobalSearchRes
         thumbnail_key: true,
         image_key: true,
         brand: { select: { name: true } },
-        inventory: {
-          select: { totalStock: true, blockedStock: true, allocatedStock: true, damagedStock: true },
-        },
       },
       orderBy: { name: "asc" },
     }),
-    db.stockBlock.findMany({
+    inventoryDb.stockBlock.findMany({
       where: {
         AND: [
           blockScope,
@@ -1136,9 +1224,6 @@ export async function globalSearchAction(query: string): Promise<GlobalSearchRes
               { requestedBy: like },
               { dealer: { is: { name: like } } },
               { dealer: { is: { dealerId: like } } },
-              { inventory: { is: { product: { is: { name: like } } } } },
-              { inventory: { is: { product: { is: { sku: like } } } } },
-              { inventory: { is: { product: { is: { productCode: like } } } } },
             ],
           },
         ],
@@ -1151,10 +1236,10 @@ export async function globalSearchAction(query: string): Promise<GlobalSearchRes
         status: true,
         quantity: true,
         dealer: { select: { name: true } },
-        inventory: { select: { product: { select: { name: true } } } },
+        inventory: { select: { productId: true } },
       },
     }),
-    db.dealer.findMany({
+    inventoryDb.dealer.findMany({
       where: { OR: [{ name: like }, { company: like }, { dealerId: like }, { phone: like }] },
       take: 5,
       select: { id: true, name: true, dealerId: true, company: true },
@@ -1168,31 +1253,48 @@ export async function globalSearchAction(query: string): Promise<GlobalSearchRes
     }),
   ]);
 
+  // Batch fetch inventory stock for found products
+  const productIds = products.map((p) => p.id);
+  const inventories = productIds.length > 0
+    ? await inventoryDb.inventory.findMany({
+        where: { productId: { in: productIds } },
+        select: { productId: true, totalStock: true, blockedStock: true, allocatedStock: true, damagedStock: true },
+      })
+    : [];
+  const inventoryMap = new Map(inventories.map((i) => [i.productId, i]));
+
+  // Batch fetch product info for found blocks
+  const blockProductIds = Array.from(new Set(blocks.map((b) => b.inventory?.productId).filter(Boolean) as string[]));
+  const blockProducts = blockProductIds.length > 0
+    ? await db.product.findMany({
+        where: { id: { in: blockProductIds } },
+        select: { id: true, name: true },
+      })
+    : [];
+  const blockProductMap = new Map(blockProducts.map((p) => [p.id, p.name]));
+
   return {
-    products: products.map((p) => ({
-      id: p.id,
-      name: p.name,
-      productNumber: p.sku || p.productCode || p.importKey || "—",
-      size: p.size,
-      brand: p.brand?.name ?? null,
-      thumbnailKey: p.thumbnail_key || p.image_key || null,
-      availableStock: p.inventory
-        ? Math.max(
-            0,
-            p.inventory.totalStock -
-              p.inventory.blockedStock -
-              p.inventory.allocatedStock -
-              p.inventory.damagedStock
-          )
-        : 0,
-    })),
+    products: products.map((p) => {
+      const inv = inventoryMap.get(p.id);
+      return {
+        id: p.id,
+        name: p.name,
+        productNumber: p.sku || p.productCode || p.importKey || "—",
+        size: p.size,
+        brand: p.brand?.name ?? null,
+        thumbnailKey: p.thumbnail_key || p.image_key || null,
+        availableStock: inv
+          ? Math.max(0, inv.totalStock - inv.blockedStock - inv.allocatedStock - inv.damagedStock)
+          : 0,
+      };
+    }),
     blocks: blocks.map((b) => ({
       id: b.id,
       blockNumber: b.block_number,
       status: b.status,
       quantity: b.quantity,
       dealer: b.dealer?.name ?? null,
-      product: b.inventory?.product?.name ?? null,
+      product: b.inventory ? blockProductMap.get(b.inventory.productId) ?? null : null,
     })),
     dealers,
     showrooms,

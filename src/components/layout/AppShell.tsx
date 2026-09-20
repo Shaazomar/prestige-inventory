@@ -1,5 +1,6 @@
 import { Suspense } from "react";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { getEffectiveSession } from "@/lib/auth";
 import { getPendingApprovalCount } from "@/services/BlockQueryService";
 import { getNeedToOrderCount } from "@/services/ProcurementService";
@@ -27,7 +28,7 @@ export async function AppShell({ children }: { children: React.ReactNode }) {
 
   const [warehouses, showrooms, pendingApprovalCount, needToOrderCount] = await Promise.all([
     isSuperAdmin
-      ? db.warehouse.findMany({ select: { id: true, name: true, code: true }, orderBy: { name: "asc" } })
+      ? inventoryDb.warehouse.findMany({ select: { id: true, name: true, code: true }, orderBy: { name: "asc" } })
       : Promise.resolve([]),
     isSuperAdmin
       ? db.showroom.findMany({ select: { id: true, name: true }, orderBy: { name: "asc" } })

@@ -1,5 +1,6 @@
 import { redirect } from "next/navigation";
 import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { getSessionContext } from "@/lib/session";
 import { canViewAuditLogs, type Role } from "@/lib/permissions";
 
@@ -10,7 +11,7 @@ export default async function AuditLogPage() {
   if (!session.authenticated) redirect("/login");
   if (!canViewAuditLogs(session.role as Role)) redirect("/dashboard");
 
-  const auditMovements = await db.inventoryMovement.findMany({
+  const movements = await inventoryDb.inventoryMovement.findMany({
     take: 50,
     orderBy: { createdAt: "desc" },
     select: {
@@ -24,11 +25,31 @@ export default async function AuditLogPage() {
       performedBy: true,
       inventory: {
         select: {
-          product: { select: { name: true, sku: true, productCode: true } },
+          productId: true,
         },
       },
     },
   });
+
+  const productIds = Array.from(
+    new Set(movements.map((m) => m.inventory?.productId).filter(Boolean) as string[])
+  );
+  const products = productIds.length > 0
+    ? await db.product.findMany({
+        where: { id: { in: productIds } },
+        select: { id: true, name: true, sku: true, productCode: true },
+      })
+    : [];
+  const productMap = new Map(products.map((p) => [p.id, p]));
+
+  const auditMovements = movements.map((m) => ({
+    ...m,
+    inventory: m.inventory
+      ? {
+          product: productMap.get(m.inventory.productId) ?? null,
+        }
+      : null,
+  }));
 
   return (
     <>

@@ -41,11 +41,13 @@ const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
 };
 
+const cmsDbUrl = process.env.CMS_DATABASE_URL || process.env.WEBSITE_DATABASE_URL || process.env.DATABASE_URL;
+
 export const db =
   globalForPrisma.prisma ??
   new PrismaClient({
     log: process.env.NODE_ENV === "development" ? ["error", "warn"] : ["error"],
-    datasources: { db: { url: withPoolSettings(process.env.DATABASE_URL) } },
+    datasources: { db: { url: withPoolSettings(cmsDbUrl) } },
   });
 
 if (process.env.NODE_ENV !== "production") globalForPrisma.prisma = db;

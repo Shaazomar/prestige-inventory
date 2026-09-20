@@ -1,0 +1,407 @@
+// Prestige — Dedicated Inventory Data Model (PostgreSQL / Neon)
+//
+// This database holds strictly inventory-related entities:
+// - Stock & Inventory balances
+// - Warehouses
+// - Dealers & Dealer sequences
+// - Stock blocks, block orders, and approval tracking
+// - Movements & inventory audit logs
+// - Procurement, shipments, and receiving records
+// - Stock bookings
+//
+// References to products and variants are made via productId and variantId.
+// Catalog definitions (names, media, descriptions, categories, SEO) live in the CMS DB.
+
+generator client {
+  provider = "prisma-client-js"
+  output   = "../node_modules/@prisma/inventory-client"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DIRECT_URL")
+}
+
+enum BlockedBy {
+  SAMSHUDIN
+  SALMAN
+}
+
+model Warehouse {
+  id          String   @id @default(cuid())
+  name        String
+  code        String   @unique
+  location    String?
+  address     String?
+  status      String   @default("ACTIVE")
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  inventories        Inventory[]
+  inventoryMovements InventoryMovement[]
+  stockBlocks        StockBlock[]
+  blockOrders        BlockOrder[]
+  shipments          Shipment[]
+  stockBookings      StockBooking[]
+
+  @@index([status])
+}
+
+model DealerSequence {
+  id         String   @id @default(cuid())
+  year       Int
+  dealerCode String
+  lastNumber Int      @default(0)
+  updatedAt  DateTime @updatedAt
+
+  @@unique([year, dealerCode])
+}
+
+model Dealer {
+  id          String   @id @default(cuid())
+  dealerId    String?  @unique
+  dealerCode  String?
+  name        String
+  company     String?
+  contact     String?
+  email       String?  @unique
+  phone       String?
+  address     String?
+  status      String   @default("ACTIVE") // ACTIVE | INACTIVE
+  showroomId  String?
+  createdById String?
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  stockBlocks   StockBlock[]
+  blockOrders   BlockOrder[]
+  stockBookings StockBooking[]
+
+  @@index([status])
+  @@index([showroomId])
+}
+
+model Inventory {
+  id             String    @id @default(cuid())
+  productId      String    @unique
+  variantId      String?
+  warehouseId    String?
+  warehouse      Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  totalStock     Float     @default(0)
+  looseStock     Float     @default(0) // pieces beyond full boxes
+  availableStock Float     @default(0)
+  blockedStock   Float     @default(0)
+  allocatedStock Float     @default(0)
+  reservedStock  Float     @default(0)
+  damagedStock   Float     @default(0)
+  transitStock   Float     @default(0)
+  minimumStock   Float     @default(0)
+  maximumStock   Float     @default(0)
+  reorderLevel   Float     @default(0)
+  stockStatus    String    @default("OUT_OF_STOCK") // AVAILABLE | LOW_STOCK | OUT_OF_STOCK | INCOMING | BLOCKED | PARTIALLY_AVAILABLE | DAMAGED
+  deliveredStock Float     @default(0)
+  brand          String?
+  productName    String?
+  productNumber  String?
+  size           String?
+  remarks        String?
+  sourceFile     String?
+  sourceSheet    String?
+  sourceRow      Int?
+  originalRawData Json?
+  needsReview    Boolean   @default(false)
+  matchConfidence Float?
+  importBatchId  String?
+  importBatch    InventoryImportBatch? @relation(fields: [importBatchId], references: [id], onDelete: SetNull)
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  blocks      InventoryBlock[]
+  stockBlocks StockBlock[]
+  movements   InventoryMovement[]
+
+  @@index([warehouseId])
+  @@index([stockStatus])
+  @@index([productId])
+  @@index([variantId])
+}
+
+model InventoryImportBatch {
+  id                    String      @id
+  sourceFile            String
+  importDate            DateTime    @default(now())
+  recordsProcessed      Int         @default(0)
+  recordsImported       Int         @default(0)
+  recordsMatched        Int         @default(0)
+  recordsUnmatched      Int         @default(0)
+  recordsNeedsReview    Int         @default(0)
+  recordsRejected       Int         @default(0)
+  totalPhysicalStock    Float       @default(0)
+  totalBlockedStock     Float       @default(0)
+  totalAvailableStock   Float       @default(0)
+  excludedDepletedRows  Int         @default(0)
+  excludedInTransitRows Int         @default(0)
+  status                String      @default("COMPLETED")
+  createdAt             DateTime    @default(now())
+  updatedAt             DateTime    @updatedAt
+
+  inventoryRecords      Inventory[]
+  reviewQueueItems      InventoryReviewQueue[]
+}
+
+model InventoryReviewQueue {
+  id                    String               @id @default(cuid())
+  importBatchId         String
+  importBatch           InventoryImportBatch @relation(fields: [importBatchId], references: [id], onDelete: Cascade)
+  sourceSheet           String
+  sourceRow             Int
+  rawData               Json
+  detectedBrand         String?
+  detectedSize          String?
+  detectedProductName   String?
+  detectedProductNumber String?
+  matchCandidates       Json?
+  matchConfidence       Float?
+  reasonForReview       String
+  status                String               @default("PENDING")
+  resolvedProductId     String?
+  resolvedAt            DateTime?
+  resolvedBy            String?
+  createdAt             DateTime             @default(now())
+  updatedAt             DateTime             @updatedAt
+
+  @@index([importBatchId])
+  @@index([status])
+}
+
+model BlockNumberSequence {
+  year      Int      @id
+  lastValue Int      @default(0)
+  updatedAt DateTime @updatedAt
+}
+
+model BlockOrder {
+  id            String     @id @default(cuid())
+  orderNumber   String     @unique
+  dealerId      String?
+  dealer        Dealer?    @relation(fields: [dealerId], references: [id], onDelete: SetNull)
+  showroomId    String?
+  warehouseId   String?
+  warehouse     Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  requestedBy   String
+  createdById   String?
+  createdRole   String?
+  approvalRoute String     @default("DIRECT") // DIRECT | INCHARGE
+  remarks       String?
+  createdAt     DateTime   @default(now())
+  expiresAt     DateTime?
+
+  items         StockBlock[]
+
+  @@index([dealerId])
+  @@index([warehouseId])
+  @@index([showroomId])
+}
+
+model StockBlock {
+  id                        String        @id @default(cuid())
+  block_number              String?       @unique
+  block_type                String        @default("BLOCKED") // BLOCKED | CONFIRMED
+  productId                 String
+  variantId                 String?
+  inventoryId               String
+  inventory                 Inventory     @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  blockOrderId              String?
+  blockOrder                BlockOrder?   @relation(fields: [blockOrderId], references: [id], onDelete: Cascade)
+  warehouseId               String?
+  warehouse                 Warehouse?    @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  dealerId                  String?
+  dealer                    Dealer?       @relation(fields: [dealerId], references: [id], onDelete: SetNull)
+  showroomId                String?
+  quantity                  Float
+  shippedQuantity           Float         @default(0)
+  deliveredQuantity         Float         @default(0)
+  shortageQuantity          Float         @default(0)
+  procurementShipmentItemId String?
+  procurementShipmentItem   ShipmentItem? @relation(fields: [procurementShipmentItemId], references: [id], onDelete: SetNull)
+  requestedBy               String
+  createdById               String?
+  createdRole               String?
+  approvedBy                String?
+  inchargeApprovedBy        String?
+  inchargeApprovedAt        DateTime?
+  managerApprovedBy         String?
+  managerApprovedAt         DateTime?
+  blocked_by                BlockedBy?
+  status                    String        @default("PENDING_MANAGER_APPROVAL")
+  remarks                   String?
+  approvalRoute             String        @default("DIRECT") // DIRECT | INCHARGE
+  createdAt                 DateTime      @default(now())
+  approvedAt                DateTime?
+  readyToShipAt             DateTime?
+  shippedAt                 DateTime?
+  expiresAt                 DateTime?
+  confirmedAt               DateTime?
+  releasedAt                DateTime?
+  cancelledAt               DateTime?
+  deliveredAt               DateTime?
+  vehicleNumber             String?
+  driverName                String?
+  driverPhone               String?
+  transporter               String?
+  expectedDeliveryAt        DateTime?
+  shippedBy                 String?
+
+  @@index([inventoryId])
+  @@index([productId])
+  @@index([variantId])
+  @@index([dealerId])
+  @@index([warehouseId])
+  @@index([showroomId])
+  @@index([status])
+}
+
+model InventoryMovement {
+  id               String     @id @default(cuid())
+  inventoryId      String
+  inventory        Inventory  @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  productId        String
+  variantId        String?
+  warehouseId      String?
+  warehouse        Warehouse? @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  movementType     String     // STOCK_IN | STOCK_OUT | BLOCKED | BLOCK_RELEASED | ALLOCATED | DEALLOCATED | DISPATCHED | IN_TRANSIT | RECEIVED | DAMAGED | RETURNED | TRANSFER_IN | TRANSFER_OUT | ADJUSTMENT
+  quantity         Float
+  previousQuantity Float
+  newQuantity      Float
+  referenceType    String?    // BLOCK | SHIPMENT | ADJUSTMENT | ORDER
+  referenceId      String?
+  reason           String?
+  performedBy      String
+  createdAt        DateTime   @default(now())
+
+  @@index([inventoryId])
+  @@index([productId])
+  @@index([warehouseId])
+  @@index([movementType])
+  @@index([createdAt])
+}
+
+model Shipment {
+  id                String         @id @default(cuid())
+  shipmentNumber    String         @unique
+  supplier          String?
+  purchaseReference String?
+  warehouseId       String?
+  warehouse         Warehouse?     @relation(fields: [warehouseId], references: [id], onDelete: SetNull)
+  status            String         @default("EXPECTED") // EXPECTED | DISPATCHED | IN_TRANSIT | ARRIVED | RECEIVING | PARTIALLY_RECEIVED | RECEIVED | CANCELLED
+  expectedDate      DateTime?
+  dispatchDate      DateTime?
+  arrivalDate       DateTime?
+  remarks           String?
+  createdById       String?
+  createdAt         DateTime       @default(now())
+  updatedAt         DateTime       @updatedAt
+
+  items             ShipmentItem[]
+
+  @@index([warehouseId])
+  @@index([status])
+}
+
+model ShipmentItem {
+  id               String       @id @default(cuid())
+  shipmentId       String
+  shipment         Shipment     @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  productId        String
+  variantId        String?
+  expectedQuantity Float
+  receivedQuantity Float        @default(0)
+  damagedQuantity  Float        @default(0)
+  shortQuantity    Float        @default(0)
+  status           String       @default("PENDING")
+
+  blocks           StockBlock[]
+
+  @@index([shipmentId])
+  @@index([productId])
+}
+
+model InventoryBlock {
+  id              String    @id @default(cuid())
+  inventoryId     String
+  inventory       Inventory @relation(fields: [inventoryId], references: [id], onDelete: Cascade)
+  blockedBy       String    // Dealer name or Sales Representative name
+  quantity        Float     // Quantity in Boxes / Units
+  remarks         String?   // Internal reservation remarks
+  approvalStatus  String    @default("PENDING") // PENDING | APPROVED | REJECTED | EXPIRED
+  blockApprovedBy String?   // Approving manager name
+  expiresAt       DateTime?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  @@index([inventoryId])
+}
+
+model InventoryHistory {
+  id          String   @id @default(cuid())
+  productId   String
+  variantId   String?
+  quantity    Float
+  type        String   // ADJUSTMENT | RESTOCK | DAMAGE | RESERVATION | TRANSIT_IN | BLOCK_APPROVED
+  notes       String?
+  createdById String?
+  createdAt   DateTime @default(now())
+
+  @@index([productId])
+}
+
+model StockBooking {
+  id                 String             @id @default(cuid())
+  bookingNumber      String             @unique
+  dealerId           String
+  dealer             Dealer             @relation(fields: [dealerId], references: [id], onDelete: Cascade)
+  warehouseId        String
+  warehouse          Warehouse          @relation(fields: [warehouseId], references: [id], onDelete: Cascade)
+  status             String             @default("DRAFT") // DRAFT | PENDING_APPROVAL | APPROVED | REJECTED | AWAITING_DEALER_CONFIRMATION | CONFIRMED | ALLOCATED | PARTIALLY_FULFILLED | FULFILLED | CANCEL_REQUESTED | CANCELLED | EXPIRED | RELEASED | ON_HOLD
+  requestedBy        String
+  requestedAt        DateTime           @default(now())
+  expiresAt          DateTime?
+  approvedBy         String?
+  approvedAt         DateTime?
+  confirmedAt        DateTime?
+  cancelledAt        DateTime?
+  releasedAt         DateTime?
+  notes              String?
+  priority           String             @default("NORMAL") // NORMAL | HIGH | URGENT
+  createdAt          DateTime           @default(now())
+  updatedAt          DateTime           @updatedAt
+  extensionRequested Boolean            @default(false)
+  extensionHours     Int?
+  extensionReason    String?
+
+  items              StockBookingItem[]
+
+  @@index([dealerId])
+  @@index([warehouseId])
+  @@index([status])
+}
+
+model StockBookingItem {
+  id                String       @id @default(cuid())
+  bookingId         String
+  booking           StockBooking @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  productId         String
+  variantId         String?
+  requestedQuantity Float
+  approvedQuantity  Float        @default(0)
+  reservedQuantity  Float        @default(0)
+  allocatedQuantity Float        @default(0)
+  fulfilledQuantity Float        @default(0)
+  cancelledQuantity Float        @default(0)
+  unit              String       @default("Boxes")
+  remarks           String?
+
+  @@index([bookingId])
+  @@index([productId])
+}

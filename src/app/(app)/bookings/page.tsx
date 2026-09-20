@@ -1,7 +1,7 @@
 import { redirect } from "next/navigation";
 import { getBookingList, getBookingSummary } from "@/services/BookingService";
 import { getSessionContext } from "@/lib/session";
-import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 import { BookingsDashboardClient } from "@/app/(app)/bookings/BookingsDashboardClient";
 
 export const revalidate = 0;
@@ -37,8 +37,8 @@ export default async function BookingsPage({
   const [bookings, summary, allDealers, allWarehouses] = await Promise.all([
     getBookingList(filters),
     getBookingSummary({ dealerId: filters.dealerId, warehouseId: filters.warehouseId, requestedBy: filters.requestedBy }),
-    db.dealer.findMany({ select: { id: true, name: true } }),
-    db.warehouse.findMany({ select: { id: true, name: true, code: true } }),
+    inventoryDb.dealer.findMany({ select: { id: true, name: true } }),
+    inventoryDb.warehouse.findMany({ select: { id: true, name: true, code: true } }),
   ]);
 
   const serializedBookings = bookings.map((b) => ({
@@ -63,8 +63,8 @@ export default async function BookingsPage({
       requestedQuantity: i.requestedQuantity,
       approvedQuantity: i.approvedQuantity,
       product: {
-        name: i.product.name,
-        sku: i.product.sku,
+        name: i.product?.name ?? "Unknown",
+        sku: i.product?.sku ?? null,
       },
     })),
   }));

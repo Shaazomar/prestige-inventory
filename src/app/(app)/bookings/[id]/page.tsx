@@ -69,7 +69,7 @@ export default async function BookingDetailPage({
       code: booking.warehouse.code,
     },
     items: booking.items.map((item) => {
-      const inv = item.product.inventory || { availableStock: 0 };
+      const inv = item.product?.inventory || { availableStock: 0 };
       return {
         id: item.id,
         productId: item.productId,
@@ -82,16 +82,16 @@ export default async function BookingDetailPage({
         unit: item.unit,
         remarks: item.remarks,
         product: {
-          id: item.product.id,
-          name: item.product.name,
-          sku: item.product.sku || item.product.productCode || item.product.importKey || "",
-          size: item.product.size || "",
-          brandName: item.product.brandId || "",
+          id: item.product?.id ?? item.productId,
+          name: item.product?.name ?? "Unknown Product",
+          sku: item.product?.sku || item.product?.productCode || item.product?.importKey || "—",
+          size: item.product?.size || "",
+          brandName: item.product?.brandId || "",
           availableStock: inv.availableStock,
-          image_key: item.product.image_key,
-          thumbnail_key: item.product.thumbnail_key,
-          lifestyleImage: item.product.lifestyleImage,
-          textureImage: item.product.textureImage,
+          image_key: item.product?.image_key,
+          thumbnail_key: item.product?.thumbnail_key,
+          lifestyleImage: item.product?.lifestyleImage,
+          textureImage: item.product?.textureImage,
         },
       };
     }),

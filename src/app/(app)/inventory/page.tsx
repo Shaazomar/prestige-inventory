@@ -2,7 +2,7 @@ import { redirect } from "next/navigation";
 import { getInventoryList, getInventoryFacets } from "@/services/InventoryService";
 import { getSessionContext } from "@/lib/session";
 import { InventoryClientTable } from "@/components/inventory/InventoryClientTable";
-import { db } from "@/lib/db";
+import { inventoryDb } from "@/lib/inventory-db";
 
 export const revalidate = 0;
 
@@ -44,8 +44,8 @@ export default async function InventoryPage({
     getInventoryFacets(),
     // Only feeds the Create/Edit stock item form's warehouse picker — fetched
     // server-side so the client doesn't duplicate this round trip on mount.
-    db.warehouse.findMany({ select: { id: true, name: true, code: true }, orderBy: { name: "asc" } }),
-    db.dealer.findMany({ where: { status: "ACTIVE" }, select: { id: true, name: true, company: true }, orderBy: { name: "asc" } }),
+    inventoryDb.warehouse.findMany({ select: { id: true, name: true, code: true }, orderBy: { name: "asc" } }),
+    inventoryDb.dealer.findMany({ where: { status: "ACTIVE" }, select: { id: true, name: true, company: true }, orderBy: { name: "asc" } }),
   ]);
 
   return (
