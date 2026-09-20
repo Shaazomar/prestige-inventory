@@ -188,7 +188,6 @@ export async function getNeedToOrderList(filters: NeedToOrderFilters, viewer: Bl
       r.showroomId ? showroomMap.get(r.showroomId) ?? null : null
     )
   );
-  if (filters.priority) items = items.filter((r) => r.priority === filters.priority);
 
   return {
     items,
